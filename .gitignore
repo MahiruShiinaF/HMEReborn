@@ -1,0 +1,10 @@
+bin/
+obj/
+Managed/
+deps/
+compile-refs/
+*.dll
+*.pdb
+.vs/
+.idea/
+*.user
