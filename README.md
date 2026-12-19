@@ -1,29 +1,11 @@
-# HMEReborn
+# HMEReborn v0.1.0-beta · 服务端源码
 
-HMEReborn (HMER) is a customized fork based on **MapEditorReborn (MER)** for **SCP: Secret Laboratory**.
+SCP:SL 15 Beta 专用服务器 Managed、LabAPI 2.0.0、.NET SDK 11 与 PowerShell 7。
 
-It is designed as a **LabAPI plugin** based on **MER 15 Public Beta**, adding custom server-side map and gameplay features.
+运行：
+./Get-Dependencies.ps1
+./Build.ps1 -GameManaged '路径/SCPSL_Data/Managed' -Cecil '路径/Mono.Cecil.dll'
 
-## Features
-- LabAPI plugin support
-- Supports custom elevators
-- Supports custom schematics
-- Map editing and custom object placement
-- Enhanced HMER custom gameplay features
+也可使用 -CompileRefs 指向匹配的 Mirror 和 Northwood.SCPSL 编译引用。Build.ps1 用 Mono.Cecil 临时生成所需编译引用，不改写游戏目录。输出位于 ProjectMER/bin/Release/net48/HMEReborn.dll。只部署 HMEReborn.dll，编译引用不用于运行。
 
-## Requirements
-- **Unity 6000.3.30f1**
-- LabAPI loader and compatible SCP: Secret Laboratory server environment
-- MER 15 Public Beta dependencies
-
-## Source / Development
-Development branch:
-- `MahiruShiinaF/MapEditorReborn` → `hmer-labapi-beta`
-
-## Credits
-- Original project: [MapEditorReborn](https://github.com/Michal78900/MapEditorReborn) by Michal78900
-- Base version: MER 15 Public Beta
-- HMEReborn customization: MahiruShiinaF
-
-## Disclaimer
-This project is a customized fork and is not an official MER release.
+程序名 HMEReborn，版本 v0.1.0-beta，C# 内部命名空间 ProjectMER。依赖版本见 dependencies.json。
