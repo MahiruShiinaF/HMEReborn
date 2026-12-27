@@ -71,6 +71,8 @@ internal sealed class ToolGunContentReader
         .ToDictionary(pair => pair.Value, pair => TypeName(pair.Key));
     private string? _target, _badge, _name, _map, _id;
     private string _targetText = "", _badgeText = "", _selectionText = "";
+    internal MapEditorObject? Aimed { get; private set; }
+    internal string? Placement { get; private set; }
     private int _count;
     private VectorLabel _position, _rotation, _scale;
 
@@ -78,32 +80,37 @@ internal sealed class ToolGunContentReader
     {
         ToolGunMode mode = gun.CreateMode ? ToolGunMode.Create : gun.SelectMode ? ToolGunMode.Select
             : gun.DeleteMode ? ToolGunMode.Delete : ToolGunMode.Ready;
+        Aimed = null;
+        Placement = null;
         string target, badge, controls;
         if (mode == ToolGunMode.Create)
         {
             var type = gun.SelectedObjectToSpawn;
             bool schematic = type == ToolGunObjectType.Schematic;
             string? name = schematic ? gun.GetSchematicName(player) : TypeName(type);
+            if (schematic) Placement = name;
             target = name ?? "暂无预制件";
             badge = Badges[type];
             controls = name == null ? "暂无可放置的预制件  ·  换弹或丢弃切换类型"
-                : schematic ? "点击放置 · 服务器设置选预制件 · 换弹或丢弃换类型"
+                : schematic ? "点击放置 · 关灯瞄准后换弹 / 丢弃切预制件"
                 : "点击放置  ·  换弹上一类  ·  丢弃下一类";
         }
         else if (mode is ToolGunMode.Select or ToolGunMode.Delete)
         {
             bool hit = ToolGunHandler.TryGetMapObject(player, out var aimed);
+            if (hit) Aimed = aimed;
             target = hit ? ObjectName(aimed) : "未指向可编辑对象";
             badge = hit ? aimed.Id : "";
             controls = mode == ToolGunMode.Select
-                ? hit ? "点击选中  ·  点空处取消选择  ·  松开瞄准返回创建" : "点击空处取消选择  ·  松开瞄准返回创建"
+                ? "点击选择 · 点空取消 · 换弹 / 丢弃切换类型"
                 : hit ? "点击删除准星目标  ·  打开手电返回创建" : "请先指向可编辑对象  ·  打开手电返回创建";
         }
         else
         {
-            target = "操作暂停";
-            badge = "";
-            controls = "打开手电进入选择  ·  松开瞄准进入删除";
+            Placement = gun.GetSchematicName(player);
+            target = Placement ?? "暂无预制件";
+            badge = gun.SelectedObjectToSpawn == ToolGunObjectType.Schematic ? gun.CatalogIndex(player) : "预览";
+            controls = "换弹 / 丢弃选模型 · 开灯松瞄准后点击放置";
         }
 
         if (_target != target)
@@ -114,7 +121,7 @@ internal sealed class ToolGunContentReader
         if (_badge != badge)
         {
             _badge = badge;
-            _badgeText = string.IsNullOrEmpty(badge) ? "" : ToolGunDisplayContent.PlainLabel(badge, 6);
+            _badgeText = string.IsNullOrEmpty(badge) ? "" : ToolGunDisplayContent.PlainLabel(badge, 8);
         }
 
         if (!ToolGunHandler.TryGetSelectedMapObject(player, out MapEditorObject selected) || selected.Base == null)

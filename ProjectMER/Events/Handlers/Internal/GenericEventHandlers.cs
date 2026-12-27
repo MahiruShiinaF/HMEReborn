@@ -21,6 +21,8 @@ public class GenericEventsHandler : CustomEventsHandler
 	public override void OnServerRoundRestarted()
 	{
 		MapUtils.UnloadAll();
+		AnimationDistance.Clear();
+		Performance.StaticToyPool.Trim(0, true);
 		PrefabManager.Reset();
 		PickupEventsHandler.Clear();
 	}
@@ -30,6 +32,7 @@ public class GenericEventsHandler : CustomEventsHandler
 		MapUtils.UnloadAll();
 		PrefabManager.RegisterPrefabs();
 		ClientSideToyManager.Clear();
+		Performance.StaticToyPool.Trim(0, true);
 
 		ToolGunItem.ItemDictionary.Clear();
 		ToolGunHandler.PlayerSelectedObjectDict.Clear();
@@ -42,7 +45,12 @@ public class GenericEventsHandler : CustomEventsHandler
 
 	public override void OnPlayerJoined(PlayerJoinedEventArgs ev)
 	{
-		Timing.CallDelayed(0.25f, () => ClientSideToyManager.SpawnFor(ev.Player));
+		Timing.CallDelayed(0.25f, () =>
+		{
+			if (ev.Player == null || ev.Player.IsDestroyed) return;
+			ClientSideToyManager.SpawnFor(ev.Player);
+			foreach (var lift in Features.Elevators.NativeLiftInstance.Runtimes) lift.Refresh(ev.Player);
+		});
 
 		// Let the server send its settings once, keeping each group with its pages.
 	}
@@ -157,6 +165,8 @@ public class GenericEventsHandler : CustomEventsHandler
 
 	public override void OnPlayerChangedSpectator(PlayerChangedSpectatorEventArgs ev)
 	{
+		if (ev.Player != null && !ev.Player.IsDestroyed)
+			foreach (var lift in Features.Elevators.NativeLiftInstance.Runtimes) lift.Refresh(ev.Player);
 		if (CullingZoneObject.AllCullingZone.Count == 0)
 			return;
 		if (ev.Player == null || ev.Player.IsDestroyed || ev.Player.IsNpc || ev.Player.IsDummy)
@@ -224,6 +234,7 @@ public class GenericEventsHandler : CustomEventsHandler
 	public override void OnPlayerLeft(PlayerLeftEventArgs ev)
 	{
 		ClientSideToyManager.RemovePlayer(ev.Player);
+		foreach (var lift in Features.Elevators.NativeLiftInstance.Runtimes) lift.Forget(ev.Player);
 		foreach (var blocker in PlayerBlockerObject.AllPlayerBlockers) blocker.Forget(ev.Player);
 		foreach (var passable in PassableObject.AllPassableObjects) passable.Forget(ev.Player);
 		foreach (var button in Features.Actions.ActionInteractableToy.Instances.Values) button.Searching.Remove(ev.Player);

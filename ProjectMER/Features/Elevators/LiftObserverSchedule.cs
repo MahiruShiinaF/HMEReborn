@@ -3,29 +3,42 @@ namespace ProjectMER.Features.Elevators;
 // Only exterior poses are eligible. Rider transfers and sway use their own clock.
 internal sealed class LiftObserverSchedule
 {
-    private readonly Dictionary<int, (uint Identity, double Due)> _next = new();
+    private readonly Dictionary<int, (uint Identity, uint View, int Hz, double Due)> _next = new();
     private readonly int _phase;
 
     internal LiftObserverSchedule(int group) => _phase = group * 37;
 
-    internal bool Due(int connection, uint identity, float distanceSquared, double now, bool critical, int nearHz = 0)
+    private readonly Func<double,bool>? _allow;
+    internal LiftObserverSchedule(int group, Func<double,bool> allow) : this(group) => _allow = allow;
+
+    internal bool Due(int connection, uint identity, float distanceSquared, double now, bool critical,
+        int nearHz = 0, int pressure = 0, uint view = 0)
     {
-        // Keep high-rate close-up motion intact even on a 240 Hz test server.
-        if (critical || distanceSquared <= 40 * 40 && nearHz <= 0) return true;
-        int hz = distanceSquared <= 40 * 40 ? Math.Clamp(nearHz,1,240) :
-            distanceSquared <= 65 * 65 ? 30 : distanceSquared <= 100 * 100 ? 15 : 5;
+        int hz = distanceSquared <= 225 ? Math.Clamp(nearHz, 0, 240) :
+            distanceSquared <= 1600 ? 30 : distanceSquared <= 4225 ? 15 :
+            distanceSquared <= 10000 ? 5 : 2;
+        if (distanceSquared > 225) hz = Math.Max(1, hz >> pressure);
+        if (critical || hz == 0)
+        {
+            _next.Remove(connection);
+            return true;
+        }
         double period = 1d / hz;
-        // Never delay a new observer, a reused connection, or a move into a closer tier.
         if (_next.TryGetValue(connection, out var slot) && slot.Identity == identity &&
-            slot.Due > now && slot.Due - now <= period) return false;
+            slot.View == view && slot.Hz >= hz)
+        {
+            if (slot.Due > now) return false;
+            if (distanceSquared > 225 && _allow != null && !_allow(now - slot.Due)) return false;
+        }
 
         // Different observers and lifts get different time slots. Align to a fixed
         // clock to prevent frame rounding from lowering the effective sync rate.
         double phase = ((_phase + connection * 17) & 63) / 64d;
         double next = (Math.Floor(now * hz + phase) + 1 - phase) / hz;
-        _next[connection] = (identity, next);
+        _next[connection] = (identity, view, hz, next);
         return true;
     }
 
+    internal void Forget(int connection) => _next.Remove(connection);
     internal void Reset() => _next.Clear();
 }

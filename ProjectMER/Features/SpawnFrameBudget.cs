@@ -8,7 +8,7 @@ internal sealed class SpawnFrameBudget
 	private int _schematicBlocks;
 	private long _frameStartedAt;
 
-	public bool TryReserve(int frame, long timestamp, bool mapObject, int limit, long budgetTicks, int cost = 1)
+	public bool TryReserve(int frame, long timestamp, bool mapObject, int limit, long budgetTicks, int cost = 1, long predictedTicks = 0)
 	{
 		if (frame != _frame || (_mapObjects == 0 && _schematicBlocks == 0))
 		{
@@ -18,7 +18,9 @@ internal sealed class SpawnFrameBudget
 			_schematicBlocks = 0;
 		}
 
-		if (timestamp - _frameStartedAt >= budgetTicks)
+		// Oversized prefabs may start on an empty frame, otherwise they could starve.
+		if ((_mapObjects != 0 || _schematicBlocks != 0) &&
+		    timestamp - _frameStartedAt >= budgetTicks - predictedTicks)
 			return false;
 
 		if (mapObject)

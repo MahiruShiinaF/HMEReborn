@@ -1,5 +1,5 @@
 using DisplayKit.Elements;
-using UserSettings.ServerSpecific;
+
 using UnityEngine;
 using LabApi.Events.Arguments.PlayerEvents;
 using LabApi.Events.CustomHandlers;
@@ -22,24 +22,17 @@ public class ToolGunEventsHandler : CustomEventsHandler
 	{
 		if (_enabled) return;
 		_enabled = true;
-		ServerSpecificSettingsSync.ServerOnSettingValueReceived += OnSetting;
-		StartHud();
-	}
 
-	private void OnSetting(ReferenceHub hub, ServerSpecificSettingBase setting)
-	{
-		if (Player.Get(hub) is Player player)
-			ToolGunItem.ReceiveSchematicSetting(player, setting);
+		StartHud();
 	}
 
 	internal void DisableHud()
 	{
 		if (!_enabled) return;
 		_enabled = false;
-		ServerSpecificSettingsSync.ServerOnSettingValueReceived -= OnSetting;
+
 		Stop();
-		ToolGunItem.RemoveSchematicSettings();
-		ServerSpecificSettingsSync.SendToAll();
+		ToolGunItem.ClearCatalog();
 	}
 
 	public override void OnServerWaitingForPlayers()
@@ -50,7 +43,7 @@ public class ToolGunEventsHandler : CustomEventsHandler
 	private void StartHud()
 	{
 		Stop();
-		ToolGunItem.RefreshSchematicSettings();
+		ToolGunItem.RefreshCatalog();
 		_toolGunCoroutine = Timing.RunCoroutine(ToolGunGUI());
 	}
 
@@ -169,7 +162,7 @@ public class ToolGunEventsHandler : CustomEventsHandler
 			return;
 
 		ev.IsAllowed = false;
-		toolGun.SelectedObjectToSpawn--;
+		Cycle(ev.Player, toolGun, -1);
 	}
 
 	public override void OnPlayerDroppingItem(PlayerDroppingItemEventArgs ev)
@@ -178,6 +171,12 @@ public class ToolGunEventsHandler : CustomEventsHandler
 			return;
 
 		ev.IsAllowed = false;
-		toolGun.SelectedObjectToSpawn++;
+		Cycle(ev.Player, toolGun, 1);
+    }
+
+    private static void Cycle(Player player, ToolGunItem gun, int direction)
+    {
+        if (gun.Standby) gun.CycleSchematic(player, direction);
+        else if (direction > 0) gun.SelectedObjectToSpawn++; else gun.SelectedObjectToSpawn--;
 	}
 }

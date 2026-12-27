@@ -20,6 +20,16 @@ public class SerializablePrimitive : SerializableObject
 	/// </summary>
 	public string Color { get; set; } = "#FF0000";
 
+	/// <summary>HDR color gain for vanilla primitive toys, 0 to 16. Does not spawn a light.</summary>
+	public float EmissionIntensity { get; set; }
+
+	internal static Color Emissive(Color color, float intensity)
+	{
+		if (!(intensity > 0f) || float.IsInfinity(intensity)) return color;
+		float gain = 1f + Mathf.Min(intensity, 16f);
+		return new Color(color.r * gain, color.g * gain, color.b * gain, color.a);
+	}
+
 	/// <summary>
 	/// Gets or sets the <see cref="SerializablePrimitive"/>'s flags.
 	/// </summary>
@@ -36,7 +46,7 @@ public class SerializablePrimitive : SerializableObject
 		primitive.transform.localScale = Scale;
 		primitive.NetworkMovementSmoothing = 60;
 
-		primitive.NetworkMaterialColor = Color.GetColorFromString();
+		primitive.NetworkMaterialColor = Emissive(Color.GetColorFromString(), EmissionIntensity);
 		primitive.NetworkPrimitiveType = PrimitiveType;
 		primitive.NetworkPrimitiveFlags = PrimitiveFlags;
 

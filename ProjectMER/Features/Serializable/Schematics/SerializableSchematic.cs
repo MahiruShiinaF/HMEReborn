@@ -108,6 +108,9 @@ public class SerializableSchematic : SerializableObject, IIndicatorDefinition
 				await SpawnFrameScheduler.WaitForBudgetAsync(token);
 			check?.Invoke(loaded);
 		}
+		using var slot = owned && map != null && ProjectMER.Singleton.Config!.AutoOptimization
+			? await Performance.ModelSchedule.Enter(SchematicName, loaded!.Blocks.Count, token) : null;
+		token.ThrowIfCancellationRequested();
 		var schematic = owned ? UnityEngine.Object.Instantiate(PrefabManager.PrimitiveObject) : instance!.GetComponent<PrimitiveObjectToy>();
 		void Discard()
 		{
@@ -158,6 +161,7 @@ public class SerializableSchematic : SerializableObject, IIndicatorDefinition
 				NetworkServer.Spawn(schematic.gameObject);
 				var root = schematic.gameObject.AddComponent<SchematicObject>();
 				root.LoadingMap = map;
+				root.AllowAutoVisuals = map != null && !ev.PreserveTransforms;
 				root.KeepEmbeddedTeslaGates = KeepEmbeddedTeslaGates;
 				try { await root.AsyncInit(data); }
 				finally { root.LoadingMap = null; }
@@ -212,8 +216,10 @@ public class SerializableSchematic : SerializableObject, IIndicatorDefinition
 					if (obj.TryGetComponent(out NetIdWaypoint waypoint)) waypoint.SetPosition();
 					if (!obj.TryGetComponent(out NetworkIdentity identity) || identity.netId == 0 ||
 					    !NetworkServer.spawned.TryGetValue(identity.netId, out var active) || active != identity) continue;
+					if (block.CacheConnectorPose && schematic.PipeUnchanged(block.ObjectId, identity)) continue;
 					NetworkServer.UnSpawn(obj.gameObject);
 					NetworkServer.Spawn(obj.gameObject);
+					if (block.CacheConnectorPose) schematic.RecordPipe(block.ObjectId, identity);
 				}
 			}
 		}

@@ -139,7 +139,11 @@ public static class PrefabManager
 
     internal static GameObject? FindNative(string name)
     {
-        if (Native.TryGetValue(name, out var prefab) && prefab) return prefab;
+        if (Native.TryGetValue(name, out var prefab) && prefab)
+        {
+            Performance.PrefabCosts.Inspect(name, prefab);
+            return prefab;
+        }
         Logger.Warn($"Unavailable native prefab: {name}");
         return null;
     }
@@ -147,6 +151,7 @@ public static class PrefabManager
     public static void Reset()
     {
         Native.Clear();
+        Performance.PrefabCosts.ResetStructures();
 		ModelPoses.Clear();
 		DoorEzKeycard = null!;
 		TeslaGate = null!;

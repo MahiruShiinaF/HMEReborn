@@ -1,4 +1,6 @@
 using AdminToys;
+using ProjectMER.Performance;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using InventorySystem.Items.Pickups;
 using LabApi.Features.Wrappers;
 using MEC;
@@ -10,6 +12,7 @@ using ProjectMER.Features.Actions;
 using ProjectMER.Features.ClientSideToys;
 using ProjectMER.Features.Elevators;
 using ProjectMER.Features.Enums;
+using ProjectMER.Features.Extensions;
 using ProjectMER.Features.Serializable;
 using ProjectMER.Features.Serializable.Schematics;
 using UnityEngine;
@@ -20,20 +23,40 @@ using Object = UnityEngine.Object;
 
 namespace ProjectMER.Features.Objects;
 
-public class SchematicObject : MonoBehaviour
+public partial class SchematicObject : MonoBehaviour
 {
 	internal static readonly HashSet<SchematicObject> Active = [];
     internal readonly Dictionary<string,string> Variables = new(StringComparer.Ordinal);
+    internal double BlockMs => _blockTicks * 1000d / Stopwatch.Frequency;
+    private long _blockTicks;
+    internal int NestedCount => _nested?.Count ?? 0;
+    internal double BuildMs { get; private set; }
+    internal bool FromCache { get; private set; }
+    internal int SourceBlocks => _expected - 1;
     internal int LiftCount { get; private set; }
     internal int AnimationCount { get; private set; }
     private int _expected;
-    internal int MissingBlocks => Math.Max(0, _expected - ObjectFromId.Values.Count(x=>x));
-    private int SpawnCost(int id)
+    internal int MissingBlocks => Math.Max(0, _expected - ObjectFromId.Values.Count(x=>x) - (_decorations?.Count ?? 0));
+    private Dictionary<int, uint>? _decorations;
+    /// <summary>Static visuals with no server Transform. Keys are schematic object IDs, values are client network IDs.</summary>
+    public IReadOnlyDictionary<int, uint> DecorationNetIds => _decorations ?? NoDecorations;
+    private static readonly IReadOnlyDictionary<int, uint> NoDecorations = new Dictionary<int, uint>();
+    internal bool AllowAutoVisuals;
+    internal int AutoVisuals { get; private set; }
+    private List<VisualPlan.Input>? _inputs;
+    private List<Transform?>? _parents;
+    private VisualPlan? _livePlan;
+    private long _spawnStart;
+    internal int MergedVisuals { get; private set; }
+    private BoxRuns? _boxRuns;
+    internal int MergedBoxes { get; private set; }
+    internal int SharedColliders { get; private set; }
+    internal int SkippedUpdates { get; private set; }
+
+    private static int SpawnCost(SchematicBlockData? block)
     {
-        if (!_blocksById.TryGetValue(id, out var block)) return 1;
+        if (block == null) return 1;
         if (block.BlockType == BlockType.NativeLift) return 16;
-        if (block.Properties != null && block.Properties.TryGetValue("Outline",out var enable)
-            && bool.TryParse(enable?.ToString(),out bool on) && on) return 8;
         return !string.IsNullOrEmpty(block.AnimatorName) || block.BlockType is BlockType.NativePrefab or BlockType.TeslaGate or BlockType.Door ? 3 : 1;
     }
 
@@ -176,6 +199,10 @@ public class SchematicObject : MonoBehaviour
 
 	private void Prepare(SchematicObjectDataList data, SchematicObject? parent)
 	{
+		_spawnStart = Stopwatch.GetTimestamp();
+        _blockTicks = 0;
+        BuildMs = 0;
+        FromCache = data.CacheHit;
 		_building = true;
 		_pendingActions?.Clear();
 		DirectoryPath = data.Path ?? string.Empty;
@@ -185,6 +212,10 @@ public class SchematicObject : MonoBehaviour
 		Active.Add(this);
 		LoadRigidbodyData();
 		IndexBlocks(data.Blocks, data.RootObjectId);
+		if (ProjectMER.Singleton.Config!.UseClientSideStaticToys && TryGetComponent(out NetworkIdentity identity) &&
+		    !GetComponentInParent<AnimatorMarker>() && !GetComponentInParent<CullingZoneObject>() &&
+		    !GetComponentInParent<ElevatorBinding>())
+			_decorationParent = identity.netId;
 		if (!GetComponentInParent<DamageableObject>() && !GetComponentInParent<CullingZoneObject>() &&
 		    !GetComponentInParent<ElevatorBinding>() && !_rigidbodyData.ContainsKey(data.RootObjectId) &&
 		    !_actionTargets.Contains(data.RootObjectId))
@@ -214,14 +245,22 @@ public class SchematicObject : MonoBehaviour
 
 	private SchematicObject Finish(SchematicObjectDataList data)
 	{
+		if (_inputs != null)
+		{
+			var plan = VisualPlan.Get(_inputs.ToArray(), SchematicCache.Epoch);
+			foreach (var part in plan.Parts) PublishPart(plan, part, _parents![part.Index]);
+			_inputs = null;
+			_parents = null;
+		}
 		BindCameras();
 		_actionTargets.Clear();
 		CompleteIndependentElevators();
+		_boxRuns = null;
 		_surfaces = null;
 		_collisionSpaces = null;
 		var damageIndex = _damageables == null ? null : _childrenByParentId;
 		_childrenByParentId = [];
-		_blocksById.Clear();
+		_blocksById = [];
 		_schematicObjectIds.Clear();
 		AddRigidbodies();
 		_rigidbodyData.Clear();
@@ -252,7 +291,11 @@ public class SchematicObject : MonoBehaviour
 		_zones = null;
 		_damageables = null;
 		_lockers = null;
+		_lockerScratch = null;
 
+		BuildMs = (Stopwatch.GetTimestamp() - _spawnStart) * 1000d / Stopwatch.Frequency;
+        if (ProjectMER.Singleton.Config!.AutoOptimization)
+            PrefabCosts.RecordModel(Name, data.Blocks.Count, AutoVisuals, MergedVisuals, data.CacheHit, BuildMs);
 		Schematic.OnSchematicSpawned(new(this, Name));
 		_building = false;
 		if (_pendingActions != null)
@@ -281,6 +324,22 @@ public class SchematicObject : MonoBehaviour
 			await AsyncCreateRecursiveCullingZone(inheritedZone, data.RootObjectId, data.Blocks, transform);
 		else
 			await AsyncCreateRecursiveFromId(data.RootObjectId, data.Blocks, transform);
+		if (_inputs != null)
+		{
+			var token = destroyCancellationToken;
+			var plan = await CompileVisuals(_inputs, token);
+			foreach (var part in plan.Parts)
+			{
+				if (!SpawnFrameScheduler.TryReserve())
+					await SpawnFrameScheduler.WaitForBudgetAsync(token);
+				token.ThrowIfCancellationRequested();
+				PublishPart(plan, part, _parents![part.Index]);
+			}
+			if (parent == null && data.Blocks.Count == plan.Source.Length && ObjectFromId.Count == 1)
+				_livePlan = plan;
+			_inputs = null;
+			_parents = null;
+		}
 		if (destroyCancellationToken.IsCancellationRequested)
 		{
 			return null;
@@ -292,16 +351,18 @@ public class SchematicObject : MonoBehaviour
 	private async Awaitable AsyncCreateRecursiveFromId(int id, List<SchematicBlockData> blocks,
 		Transform parentGameObject)
 	{
-		int cost = SpawnCost(id);
-		if (!SpawnFrameScheduler.TryReserve(cost: cost))
-			await SpawnFrameScheduler.WaitForBudgetAsync(destroyCancellationToken, cost: cost);
+		_blocksById.TryGetValue(id, out var blockData);
+		var profile = blockData == null ? null : PrefabCosts.For(blockData);
+		long prediction = profile?.PredictedTicks ?? 0;
+		int cost = SpawnCost(blockData);
+		if (!SpawnFrameScheduler.TryReserve(cost: cost, predictedTicks: prediction))
+			await SpawnFrameScheduler.WaitForBudgetAsync(destroyCancellationToken, cost: cost, predictedTicks: prediction);
 
 		if (destroyCancellationToken.IsCancellationRequested)
 		{
 			return;
 		}
 		
-		_blocksById.TryGetValue(id, out SchematicBlockData? blockData);
 		if (blockData?.BlockType == BlockType.Schematic)
 		{
 			await SpawnNestedAsync(blockData, parentGameObject, null);
@@ -310,7 +371,7 @@ public class SchematicObject : MonoBehaviour
 		Transform? childGameObjectTransform = transform; // Create the object first before creating children.
 
 		if (blockData != null)
-			childGameObjectTransform = CreateObject(blockData, parentGameObject);
+			childGameObjectTransform = CreateMeasured(blockData, parentGameObject, profile);
 
 		if (childGameObjectTransform == null)
 			return;
@@ -340,7 +401,7 @@ public class SchematicObject : MonoBehaviour
 
 	private void CreateRecursiveFromID(int id, List<SchematicBlockData> blocks, Transform parentGameObject)
 	{
-		_blocksById.TryGetValue(id, out SchematicBlockData? blockData);
+		_blocksById.TryGetValue(id, out var blockData);
 		if (blockData?.BlockType == BlockType.Schematic)
 		{
 			SpawnNested(blockData, parentGameObject, null);
@@ -375,16 +436,18 @@ public class SchematicObject : MonoBehaviour
 	private async Awaitable AsyncCreateRecursiveCullingZone(CullingZoneObject cullingZoneObject, int id,
 		List<SchematicBlockData> blocks, Transform parentGameObject)
 	{
-		int cost = SpawnCost(id);
-		if (!SpawnFrameScheduler.TryReserve(cost: cost))
-			await SpawnFrameScheduler.WaitForBudgetAsync(destroyCancellationToken, cost: cost);
+		_blocksById.TryGetValue(id, out var blockData);
+		var profile = blockData == null ? null : PrefabCosts.For(blockData);
+		long prediction = profile?.PredictedTicks ?? 0;
+		int cost = SpawnCost(blockData);
+		if (!SpawnFrameScheduler.TryReserve(cost: cost, predictedTicks: prediction))
+			await SpawnFrameScheduler.WaitForBudgetAsync(destroyCancellationToken, cost: cost, predictedTicks: prediction);
 
 		if (destroyCancellationToken.IsCancellationRequested)
 		{
 			return;
 		}
 		
-		_blocksById.TryGetValue(id, out SchematicBlockData? blockData);
 		if (blockData?.BlockType == BlockType.Schematic)
 		{
 			await SpawnNestedAsync(blockData, parentGameObject, cullingZoneObject);
@@ -393,7 +456,7 @@ public class SchematicObject : MonoBehaviour
 		Transform? childGameObjectTransform = transform;
 
 		if (blockData != null)
-			childGameObjectTransform = CreateObject(blockData, parentGameObject);
+			childGameObjectTransform = CreateMeasured(blockData, parentGameObject, profile);
 
 		if (childGameObjectTransform == null)
 			return;
@@ -420,7 +483,7 @@ public class SchematicObject : MonoBehaviour
 
 	private void CreateRecursiveCullingZone(CullingZoneObject cullingZoneObject, int id, List<SchematicBlockData> blocks, Transform parentGameObject)
 	{
-		_blocksById.TryGetValue(id, out SchematicBlockData? blockData);
+		_blocksById.TryGetValue(id, out var blockData);
 		if (blockData?.BlockType == BlockType.Schematic)
 		{
 			SpawnNested(blockData, parentGameObject, cullingZoneObject);
@@ -501,6 +564,10 @@ public class SchematicObject : MonoBehaviour
 		if (zone != null)
 			zone.RegisterObject(root.gameObject, block.BlockType);
 		var child = root.gameObject.AddComponent<SchematicObject>();
+		child.AllowAutoVisuals = AllowAutoVisuals && !ev.PreserveTransforms && zone == null &&
+		    _collisionSpaces?.ContainsKey(block.ParentId) == true &&
+		    !_actionTargets.Contains(block.ObjectId) && !_rigidbodyData.ContainsKey(block.ObjectId) &&
+		    string.IsNullOrEmpty(block.AnimatorName);
 		(_nested ??= []).Add(child);
 		return child;
 	}
@@ -564,6 +631,10 @@ public class SchematicObject : MonoBehaviour
 	private List<SchematicBlockData>? _zones;
 	private List<DamageableObject>? _damageables;
 	private List<Locker>? _lockers;
+	private List<Locker>? _lockerScratch;
+	private Dictionary<int, SchematicBlockData>? _emissiveTargets;
+	internal Color ActionColor(int id, Color color) =>
+		_emissiveTargets != null && _emissiveTargets.TryGetValue(id, out var block) ? block.PrimitiveColor(color) : color;
 	private List<PickupRegistration>? _buttons;
 	internal void TrackButton(PickupRegistration owner) => (_buttons ??= []).Add(owner);
 
@@ -583,7 +654,7 @@ public class SchematicObject : MonoBehaviour
 			{
 				case "PrimitiveType": case "PrimitiveFlags": case "Color": case "Static":
 				case "MovementSmoothing": case "Outline": case "OutlineColor": case "OutlineWidth":
-				case "Collidable": break;
+				case "EmissionIntensity": case "CompactVisual": case "Collidable": break;
 				case "Scp106Passable": case "GhostlyPassable": case "Damageable":
 					if (pair.Value is not false) return false;
 					break;
@@ -618,10 +689,29 @@ public class SchematicObject : MonoBehaviour
 			return block;
 		}
 		var type = (PrimitiveToyType)Convert.ToInt32(props!["PrimitiveType"]);
-		return (_surfaces ??= new()).Add((type, flags & ~PrimitiveFlags.Visible, pose)) ? block : block.VisualCopy();
+		if ((_surfaces ??= new()).Add((type, flags & ~PrimitiveFlags.Visible, pose))) return block;
+		SharedColliders++;
+		return block.VisualCopy();
 	}
 
+	private Transform? CreateMeasured(SchematicBlockData block, Transform parent, PrefabCosts.Profile? profile)
+	{
+		if (profile == null) return CreateObject(block, parent);
+		long start = Stopwatch.GetTimestamp();
+		var result = CreateObject(block, parent);
+		if (result != null) profile.Observe(start);
+		return result;
+	}
+
+    // Synchronous block work only: exclude scheduler waits and nested builds.
     private Transform? CreateObject(SchematicBlockData block, Transform parentTransform)
+    {
+        long start = Stopwatch.GetTimestamp();
+        try { return CreateBlock(block, parentTransform); }
+        finally { _blockTicks += Stopwatch.GetTimestamp() - start; }
+    }
+
+    private Transform? CreateBlock(SchematicBlockData block, Transform parentTransform)
 	{
 		if (block == null)
 			return null;
@@ -649,7 +739,29 @@ public class SchematicObject : MonoBehaviour
             return anchor;
         }
 
-        // A client-only leaf must never be the network parent of a server-owned child.
+		// The legacy opt-in path remains available to plugins. Automatic compaction
+		// is limited to map-owned leaves with a known, stable network parent.
+		if (!correctedParent && _decorationParent != 0 && block.BlockType == BlockType.Primitive &&
+		    block.Properties != null && !_actionTargets.Contains(block.ObjectId) &&
+		    !_childrenByParentId.ContainsKey(block.ObjectId) && !_rigidbodyData.ContainsKey(block.ObjectId) &&
+		    string.IsNullOrEmpty(block.AnimatorName) && SafePhysicsFields(block.Properties) &&
+		    block.GetPrimitiveFlags() == PrimitiveFlags.Visible)
+		{
+			bool manual = parentTransform == transform &&
+			    block.Properties.TryGetValue("CompactVisual", out var compact) && compact is true &&
+			    block.ShouldCreateClientSideToy();
+			if (manual || CanAutoCompact(block))
+			{
+				uint netId = parentTransform == transform ? _decorationParent :
+				    parentTransform.TryGetComponent(out NetworkIdentity parentId) ? parentId.netId : 0;
+				if (netId != 0)
+				{
+					RegisterDecoration(block, netId, !manual ? parentTransform : null);
+					if (!manual) AutoVisuals++;
+					return null;
+				}
+			}
+		}
         bool animated = !string.IsNullOrEmpty(block.AnimatorName) || parentTransform.GetComponentInParent<AnimatorMarker>() != null;
         if (!correctedParent && !animated && block.BlockType is BlockType.Primitive or BlockType.Empty)
             block = ShareSurface(block);
@@ -657,7 +769,7 @@ public class SchematicObject : MonoBehaviour
             && parentTransform.GetComponentInParent<CullingZoneObject>() == null
             && parentTransform.GetComponentInParent<ElevatorBinding>() == null
             && !_rigidbodyData.ContainsKey(block.ObjectId)
-            && !block.Properties.Keys.Any(k => k.StartsWith("Action", StringComparison.Ordinal)))
+            && block.Properties != null && !block.Properties.Keys.Any(k => k.StartsWith("Action", StringComparison.OrdinalIgnoreCase)))
             return CreateClientSideToy(block, parentTransform);
 
         GameObject? gameObject = block.Create(this, parentTransform);
@@ -688,12 +800,17 @@ public class SchematicObject : MonoBehaviour
 		if (block.BlockType == BlockType.Primitive && gameObject.TryGetComponent<AdminToys.PrimitiveObjectToy>(out var plane))
             PlaneCollision.Apply(plane);
         ObjectFromId.Add(block.ObjectId, gameObject.transform);
+		if (block.CacheConnectorPose && gameObject.TryGetComponent(out NetworkIdentity pipe)) RecordPipe(block.ObjectId, pipe);
+		if (block.BlockType == BlockType.Primitive && block.Properties?.ContainsKey("EmissionIntensity") == true &&
+		    _actionTargets.Contains(block.ObjectId)) (_emissiveTargets ??= [])[block.ObjectId] = block;
 		if (block.BlockType == BlockType.CullingZone) (_zones ??= []).Add(block);
 		if (block.BlockType == BlockType.Empty && gameObject.TryGetComponent(out DamageableObject damageable))
 			(_damageables ??= []).Add(damageable);
-		if (block.BlockType is BlockType.Locker or BlockType.NativePrefab or BlockType.MirrorPrefab)
-			foreach (var locker in gameObject.GetComponentsInChildren<Locker>())
-				(_lockers ??= []).Add(locker);
+		if (block.BlockType is BlockType.Locker or BlockType.NativePrefab or BlockType.MirrorPrefab && !block.IsPipe)
+		{
+			gameObject.GetComponentsInChildren(false, _lockerScratch ??= new List<Locker>());
+			if (_lockerScratch.Count != 0) (_lockers ??= []).AddRange(_lockerScratch);
+		}
 		// Creation is parent-first even if an old JSON file lists the children first.
 		// Keep that order on drag too, so detached children don't lag one update.
 		if (block.BlockType is BlockType.Workstation or BlockType.Locker or BlockType.Door or
@@ -706,9 +823,6 @@ public class SchematicObject : MonoBehaviour
 			var axes = pose.ChildSpace(gameObject.transform, block.PlacementScale);
 			if (axes != gameObject.transform) (_childSpaces ??= []).Add(block.ObjectId, axes);
 		}
-        if (block.BlockType == BlockType.Primitive && block.Properties.ContainsKey("Outline") &&
-            gameObject.TryGetComponent<AdminToys.PrimitiveObjectToy>(out var source))
-            PrimitiveOutline.Attach(block, source.transform, source.netId, source.NetworkPrimitiveFlags);
 		if (animated && gameObject.TryGetComponent(out AdminToyBase animatedToy))
         {
             animatedToy.NetworkIsStatic = false;
@@ -718,7 +832,14 @@ public class SchematicObject : MonoBehaviour
                 !_actionTargets.Contains(block.ObjectId) && !_rigidbodyData.ContainsKey(block.ObjectId) &&
                 !_childrenByParentId.ContainsKey(block.ObjectId) &&
                 (animatedToy is not AdminToys.PrimitiveObjectToy prim || (prim.NetworkPrimitiveFlags & AdminToys.PrimitiveFlags.Collidable) == 0))
+            {
                 AnimationDistance.Track(animatedToy);
+                if (AllowAutoVisuals && _collisionSpaces?.ContainsKey(block.ParentId) == true &&
+                    block.BlockType == BlockType.Primitive && block.GetPrimitiveFlags() == PrimitiveFlags.Visible &&
+                    !string.IsNullOrEmpty(block.AnimatorName) && SafePhysicsFields(block.Properties) &&
+                    block.Properties != null && block.Scale.magnitude <= 1.8f)
+                    (_sleepable ??= []).Add(gameObject);
+            }
         }
 
 		if (ProjectMER.Singleton.Config.ActionEnabled)
@@ -740,9 +861,54 @@ public class SchematicObject : MonoBehaviour
 		return gameObject.transform;
 	}
 
+	private uint _decorationParent;
+	private string? _lastVisualColor;
+	private Color _lastVisualBase;
+
+	private bool CanAutoCompact(SchematicBlockData block)
+	{
+		// The collision-space index contains only unanimated, plain Empty ancestors.
+		if (!AllowAutoVisuals || !ProjectMER.Singleton.Config!.AutoOptimization ||
+		    _collisionSpaces == null || !_collisionSpaces.ContainsKey(block.ParentId)) return false;
+		var props = block.Properties;
+		return (!props.TryGetValue("Static", out var stationary) || stationary is true) &&
+		       (!props.TryGetValue("CompactVisual", out var compact) || compact is true) &&
+		       (!props.TryGetValue("Collidable", out var collision) || collision is false);
+	}
+
+	private void RegisterDecoration(SchematicBlockData block, uint parentNetId, Transform? parent)
+	{
+		var color = VisualColor(block);
+		var type = (PrimitiveToyType)Convert.ToInt32(block.Properties["PrimitiveType"]);
+		bool stream = parent && ProjectMER.Singleton.Config!.StreamDecorations &&
+		    type is PrimitiveToyType.Cube or PrimitiveToyType.Sphere or PrimitiveToyType.Cylinder &&
+		    Streamable(parent!, block.Scale, color);
+		if (parent && type == PrimitiveToyType.Cube && Mergeable(block, color))
+		{
+			(_inputs ??= []).Add(Input(block, color, stream));
+			(_parents ??= []).Add(stream ? parent : null);
+			return;
+		}
+		var visual = new ClientSidePrimitive
+		{
+			NetId = NetworkIdentity.GetNextNetworkId(), ParentNetId = parentNetId,
+			LocalPosition = block.Position, LocalRotation = Quaternion.Euler(block.Rotation), Scale = block.Scale,
+			Type = type, Color = color, IsStatic = true, Flags = PrimitiveFlags.Visible
+		};
+		(_decorations ??= []).Add(block.ObjectId, visual.NetId);
+		ClientSideToyManager.Register(visual, stream ? parent : null);
+	}
+
 	private Transform? CreateClientSideToy(SchematicBlockData block, Transform parentTransform)
 	{
-		ClientSideToyAnchor anchor = block.CreateClientSideToyAnchor();
+		bool boxAnchor = block.BlockType == BlockType.Primitive && SafePhysicsFields(block.Properties) &&
+		    !block.Properties.ContainsKey("Collidable") &&
+		    (PrimitiveToyType)Convert.ToInt32(block.Properties["PrimitiveType"]) == PrimitiveToyType.Cube &&
+		    block.GetPrimitiveFlags() == (PrimitiveFlags.Visible | PrimitiveFlags.Collidable);
+		bool pool = (boxAnchor || block.BlockType == BlockType.Light) && AllowAutoVisuals &&
+		    _collisionSpaces?.ContainsKey(block.ParentId) == true &&
+		    ProjectMER.Singleton.Config is { AutoOptimization: true, ReuseStaticToys: true };
+		ClientSideToyAnchor anchor = pool ? StaticToyPool.Rent(block, boxAnchor) : block.CreateClientSideToyAnchor();
 		var anchorGameObject = anchor.gameObject;
 		anchorGameObject.name = block.Name;
 
@@ -757,9 +923,28 @@ public class SchematicObject : MonoBehaviour
 			return null;
 		}
 
-		ClientSideToyManager.Register(clientSideToy!);
-        if (clientSideToy is ClientSidePrimitive primitive && block.Properties.ContainsKey("Outline"))
-            PrimitiveOutline.Attach(block, objectTransform, primitive.NetId, primitive.Flags);
+		if (AllowAutoVisuals && _collisionSpaces?.ContainsKey(block.ParentId) == true &&
+		    ProjectMER.Singleton.Config is { AutoOptimization: true, MergeStaticBoxColliders: true } &&
+		    clientSideToy is ClientSidePrimitive { Type: PrimitiveToyType.Cube, Flags: var flags } &&
+		    flags == (PrimitiveFlags.Collidable | PrimitiveFlags.Visible) &&
+		    SafePhysicsFields(block.Properties) &&
+		    !block.Properties.ContainsKey("Collidable") && anchor.TryGetComponent<BoxCollider>(out var box))
+			MergedBoxes += (_boxRuns ??= new BoxRuns()).Add(box);
+
+		bool stable = AllowAutoVisuals && _collisionSpaces?.ContainsKey(block.ParentId) == true &&
+		    ProjectMER.Singleton.Config!.AutoOptimization && clientSideToy!.ParentNetId != 0;
+		if (stable && clientSideToy is ClientSidePrimitive { Type: PrimitiveToyType.Cube } wall &&
+		    wall.Flags == (PrimitiveFlags.Visible | PrimitiveFlags.Collidable) && wall.Color.a == 1f &&
+		    SafePhysicsFields(block.Properties) && anchor.TryGetComponent<BoxCollider>(out var solid))
+			OpaqueWalls.Track(wall, solid);
+		bool light = stable && ProjectMER.Singleton.Config is { StreamDecorations: true, StreamStaticLights: true } &&
+		    clientSideToy is ClientSideLightSourceToy { LightType: LightType.Point or LightType.Spot,
+		        LightRange: > 0 and <= 40, LightIntensity: > 0 } &&
+		    block.Properties.Keys.All(k => k is "Static" or "Color" or "Intensity" or "Range" or "LightType"
+		        or "ShadowType" or "Shadows" or "Shape" or "SpotAngle" or "InnerSpotAngle"
+		        or "ShadowStrength" or "Flicker" or "FlickerZone" or "MovementSmoothing");
+		ClientSideToyManager.Register(clientSideToy!, light ? parentTransform : null);
+		if (pool && (boxAnchor || light)) (_reusable ??= []).Add((block.ObjectId, anchor));
 		ObjectFromId.Add(block.ObjectId, objectTransform);
 		return objectTransform;
 	}
@@ -769,8 +954,7 @@ public class SchematicObject : MonoBehaviour
 		if (ActionHostsByObjectId.ContainsKey(block.ObjectId))
 			return;
 
-		List<ActionEventList> actionEvents = ActionEventSerialization.ReadEventListsFromProperties(block.Properties);
-		if (actionEvents.Count == 0)
+		if (!ActionEventSerialization.TryReadActions(block.Properties, out var actionEvents))
 			return;
 			
 		ActionEventHostObject actionHost = new(this, block.ObjectId);
@@ -791,6 +975,23 @@ public class SchematicObject : MonoBehaviour
 	}
 
 	internal readonly List<SchematicBlockData> MovementBlocks = [];
+
+	// Track the last published pose per instance, not the previous drag sample.
+	private Dictionary<int, (uint net, Vector3 pos, Quaternion rot, Vector3 scale)>? _publishedPipes;
+	internal void RecordPipe(int id, NetworkIdentity identity)
+	{
+		var t = identity.transform;
+		(_publishedPipes ??= [])[id] = (identity.netId, t.position, t.rotation, t.localScale);
+	}
+
+	internal bool PipeUnchanged(int id, NetworkIdentity identity)
+	{
+		if (_publishedPipes == null || !_publishedPipes.TryGetValue(id, out var last) || last.net != identity.netId) return false;
+		var t = identity.transform;
+		if (!last.pos.Equals(t.position) || !last.rot.Equals(t.rotation) || !last.scale.Equals(t.localScale)) return false;
+		SkippedUpdates++;
+		return true;
+	}
 	private List<SchematicObject>? _nested;
 	internal IEnumerable<SchematicObject> MovementTree()
 	{
@@ -874,6 +1075,7 @@ public class SchematicObject : MonoBehaviour
         AnimatorCache.Clear();
     }
 
+    private HashSet<GameObject>? _sleepable;
     private bool AddAnimators()
 	{
 		bool isAnimated = false;
@@ -881,10 +1083,15 @@ public class SchematicObject : MonoBehaviour
 		{
 			isAnimated = true;
 			foreach (KeyValuePair<GameObject, RuntimeAnimatorController> pair in _animators)
-				pair.Key.AddComponent<Animator>().runtimeAnimatorController = pair.Value;
+			{
+				var animator = pair.Key.AddComponent<Animator>();
+				animator.runtimeAnimatorController = pair.Value;
+				if (_sleepable?.Contains(pair.Key) == true) AnimationDistance.TrackLoop(animator);
+			}
 		}
 
 		AnimationCount = _animators.Count;
+        _sleepable = null;
         _animators.Clear();
 		return isAnimated;
 	}
@@ -924,6 +1131,7 @@ public class SchematicObject : MonoBehaviour
 		}
 		catch (Exception exception)
 		{
+			AllowAutoVisuals = false;
 			Logger.Error($"Cannot read rigidbody data for schematic '{Name}': {exception}");
 		}
 	}
@@ -954,12 +1162,37 @@ public class SchematicObject : MonoBehaviour
 	}
 
 
-	public void Destroy() => Destroy(gameObject);
+	private List<(int Id, ClientSideToyAnchor Anchor)>? _reusable;
+
+	internal void Recycle()
+	{
+		if (_reusable == null || _building || ProjectMER.Singleton?.Config is not
+		    { AutoOptimization: true, ReuseStaticToys: true }) return;
+		foreach (var (id, anchor) in _reusable)
+		{
+			if (!anchor || !anchor.transform.IsChildOf(transform)) continue;
+			StaticToyPool.Return(anchor);
+			if (anchor.NetId == 0) ObjectFromId.Remove(id);
+		}
+		_reusable = null;
+	}
+
+	public void Destroy() { Recycle(); Destroy(gameObject); }
 
 	private void OnDestroy()
 	{
 		_pendingActions?.Clear();
 		Active.Remove(this);
+		_inputs = null;
+		_parents = null;
+		_livePlan = null;
+		if (_decorations != null)
+		{
+			IEnumerable<uint> ids = _decorations.Values;
+			if (MergedVisuals > 0) ids = ids.Distinct();
+			foreach (uint id in ids) ClientSideToyManager.Unregister(id);
+			_decorations.Clear();
+		}
 		if (_buttons != null)
 			foreach (var owner in _buttons) PickupEventsHandler.Release(owner);
 		Timing.KillCoroutines(ActionTag);
@@ -1073,8 +1306,8 @@ public class SchematicObject : MonoBehaviour
 			if (!_childrenByParentId.TryGetValue(block.ParentId, out List<SchematicBlockData>? children))
 				_childrenByParentId.Add(block.ParentId, children = []);
 			children.Add(block);
-			if (ProjectMER.Singleton.Config!.ActionEnabled && block.Properties?.ContainsKey("ActionEvents") == true)
-				foreach (var group in ActionEventSerialization.ReadEventListsFromProperties(block.Properties))
+			if (ProjectMER.Singleton.Config!.ActionEnabled && ActionEventSerialization.TryReadActions(block.Properties, out var events))
+				foreach (var group in events)
 					foreach (var action in group.Actions)
 						_actionTargets.Add(action.TargetId == 0 ? block.ObjectId : action.TargetId);
 			if (block.BlockType == BlockType.Schematic)
@@ -1082,6 +1315,7 @@ public class SchematicObject : MonoBehaviour
 		}
 	}
 
-	private IEnumerable<SchematicBlockData> GetChildren(int parentId) =>
-		_childrenByParentId.TryGetValue(parentId, out List<SchematicBlockData>? children) ? children : Array.Empty<SchematicBlockData>();
+	private static readonly List<SchematicBlockData> NoChildren = [];
+	private List<SchematicBlockData> GetChildren(int parentId) =>
+		_childrenByParentId.TryGetValue(parentId, out List<SchematicBlockData>? children) ? children : NoChildren;
 }

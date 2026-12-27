@@ -48,6 +48,7 @@ public enum ExtendedRoomName
     LczCheckpointC = (int)MapGeneration.RoomName.LczCheckpointC,
     HczCheckpointC = (int)MapGeneration.RoomName.HczCheckpointC,
     LczGreenhouse2 = (int)MapGeneration.RoomName.LczGreenhouse2,
+    Hcz953 = (int)MapGeneration.RoomName.Hcz953,
     SzGateA = (int)MapGeneration.RoomName.SzGateA,
     SzGateB = (int)MapGeneration.RoomName.SzGateB,
     SzCassie = (int)MapGeneration.RoomName.SzCassie,

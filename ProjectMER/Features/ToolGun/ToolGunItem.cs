@@ -9,7 +9,7 @@ using ProjectMER.Features.Objects;
 using ProjectMER.Features.Serializable;
 using ProjectMER.Features.Serializable.Lockers;
 using ProjectMER.Features.Serializable.Schematics;
-using UserSettings.ServerSpecific;
+
 
 namespace ProjectMER.Features.ToolGun;
 
@@ -40,72 +40,36 @@ public class ToolGunItem
 	};
 
 	private static string[] _names = [];
-    private static readonly List<SSDropdownSetting> _menus = [];
-    private static readonly SSGroupHeader Header = new("HMEReborn");
     private static readonly Dictionary<Player, int> _selectedSchematics = [];
-    private const int PageSize = 200;
-    private const int FirstPageId = ProjectMER.MerSettingId - 1000;
-
-    internal static void RefreshSchematicSettings()
+    internal bool Standby => !Firearm.IsEmittingLight && AdsModule.AdsTarget;
+    internal static void RefreshCatalog()
     {
-        string[] names = MapUtils.GetAvailableSchematicNames()
-            .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ToArray();
-        var settings = ServerSpecificSettingsSync.DefinedSettings ?? [];
-        if (_menus.Count > 0 && names.SequenceEqual(_names) && settings.Contains(Header)
-            && _menus.All(menu => settings.Contains(menu))) return;
-        var entries = settings.Where(x => x != Header && !_menus.Contains(x)).ToList();
-        entries.Add(Header);
-        _names = names;
-        _selectedSchematics.Clear();
-        _menus.Clear();
-        int pages = Math.Max(1, (names.Length + PageSize - 1) / PageSize);
-        for (int page = 0; page < pages; page++)
+        var names = MapUtils.GetAvailableSchematicNames().Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ToArray();
+        if (_names.SequenceEqual(names)) return;
+        foreach (var player in _selectedSchematics.Keys.ToArray())
         {
-            // Native option count and selected index are bytes. Split large catalogs without losing entries.
-            string[] options = new[] { names.Length == 0 ? "暂无预制件" : "请选择预制件" }
-                .Concat(names.Skip(page * PageSize).Take(PageSize)).ToArray();
-            var menu = new SSDropdownSetting(FirstPageId - page,
-                pages == 1 ? "切换要创建的预制件" : $"切换预制件（{page + 1}/{pages}）",
-                options, hint: "选择后工具枪自动切换到预制件创建类型。");
-            _menus.Add(menu);
-            entries.Add(menu);
+            int index = _names.Length == 0 ? -1 : Array.IndexOf(names, _names[GetIndex(player)]);
+            if (index < 0) _selectedSchematics.Remove(player);
+            else _selectedSchematics[player] = index;
         }
-        ServerSpecificSettingsSync.DefinedSettings = entries.ToArray();
-        ServerSpecificSettingsSync.SendToAll();
+        _names = names;
     }
-
-    internal static void RemoveSchematicSettings()
-    {
-        ServerSpecificSettingsSync.DefinedSettings = (ServerSpecificSettingsSync.DefinedSettings ?? [])
-            .Where(x => x != Header && !_menus.Contains(x)).ToArray();
-        _menus.Clear();
-        _selectedSchematics.Clear();
-        _names = [];
-    }
-
     internal static void ForgetPlayer(Player player) => _selectedSchematics.Remove(player);
+    internal static void ClearCatalog() { _selectedSchematics.Clear(); _names = []; }
+    internal string CatalogIndex(Player player) => _names.Length == 0 ? "0 / 0" : $"{GetIndex(player)+1} / {_names.Length}";
 
-    internal static void ReceiveSchematicSetting(Player player, ServerSpecificSettingBase setting)
-    {
-        if (setting is not SSDropdownSetting dropdown) return;
-        int page = _menus.FindIndex(menu => menu.SettingId == dropdown.SettingId);
-        if (page < 0 || dropdown.SyncSelectionIndexRaw <= 0 || dropdown.SyncSelectionIndexRaw > PageSize) return;
-        int index = page * PageSize + dropdown.SyncSelectionIndexRaw - 1;
-        if (index >= _names.Length) return;
-        _selectedSchematics[player] = index;
-        foreach (ItemBase item in player.Inventory.UserInventory.Items.Values)
-            if (item.IsToolGun(out var gun)) gun.SelectedObjectToSpawn = ToolGunObjectType.Schematic;
-    }
-
-    private int GetIndex(Player player) => _selectedSchematics.TryGetValue(player, out int index)
+    private static int GetIndex(Player player) => _selectedSchematics.TryGetValue(player, out int index)
         && index >= 0 && index < _names.Length ? index : 0;
 
     internal string? GetSchematicName(Player player) => _names.Length == 0 ? null : _names[GetIndex(player)];
 
-    internal void SelectNextSchematic(Player player)
+    internal void CycleSchematic(Player player, int direction)
     {
         if (_names.Length == 0) return;
-        _selectedSchematics[player] = (GetIndex(player) + 1) % _names.Length;
+        if (SelectedObjectToSpawn == ToolGunObjectType.Schematic)
+            _selectedSchematics[player] = (GetIndex(player) + direction + _names.Length) % _names.Length;
+        else _selectedSchematics[player] = GetIndex(player);
         SelectedObjectToSpawn = ToolGunObjectType.Schematic;
     }
 
@@ -154,8 +118,7 @@ public class ToolGunItem
 
 		ItemDictionary.Add(toolgun.ItemSerial, new ToolGunItem(toolgun));
 		
-        RefreshSchematicSettings();
-        ServerSpecificSettingsSync.SendToPlayer(player.ReferenceHub);
+        RefreshCatalog();
         if (_selectedSchematics.ContainsKey(player))
             ItemDictionary[toolgun.ItemSerial].SelectedObjectToSpawn = ToolGunObjectType.Schematic;
 

@@ -14,7 +14,7 @@ internal sealed class DiagnosticsCommand(string command) : ICommand
     public string Description => command switch {
         "profile" => "采样全服帧耗时和 Mirror 出站量（1–120 秒）",
         "validate" => "检查活动 Schematic 的对象及动作引用",
-        _ => "性能统计 top/network/animation/elevator/outline/schematic" };
+        _ => "性能统计 auto/top/network/animation/elevator/schematic" };
     public bool Execute(ArraySegment<string> arguments, ICommandSender sender, out string response)
     {
         if (!sender.HasAnyPermission("mpr." + command))
@@ -71,6 +71,14 @@ internal sealed class DiagnosticsCommand(string command) : ICommand
             return true;
         }
         var roots = SchematicObject.Active.Where(s => s).ToArray();
+        if (mode == "perf" && arg == "auto")
+        {
+            bool enabled = ProjectMER.Singleton.Config!.AutoOptimization;
+            int automatic = roots.Sum(s => s.AutoVisuals);
+            response = $"自动优化 {(enabled ? "开" : "关")} | 模型 {roots.Length} | 轻量化 {automatic} | 合并减少 {roots.Sum(s => s.MergedVisuals)}\n" +
+                $"{Performance.SchematicCache.Report} | 降载 {Performance.ModelSchedule.Limited} | 待发 {ClientSideToyManager.Backlog} | {Performance.PrefabCosts.Report}";
+            return true;
+        }
         if (mode == "validate")
         {
             var errors = new List<string>();
@@ -86,17 +94,16 @@ internal sealed class DiagnosticsCommand(string command) : ICommand
             response = $"共 {roots.Length} 个实例，{errors.Count} 项待核实（含生成中）\n" + string.Join("\n",errors.Take(20));
             return true;
         }
-        if (arg is not ("" or "top" or "animation" or "elevator" or "outline" or "schematic"))
+        if (arg is not ("" or "top" or "animation" or "elevator" or "schematic"))
         {
-            response = "mp perf top/network/animation/elevator/outline/schematic";
+            response = "mp perf auto/top/network/animation/elevator/schematic";
             return false;
         }
         int Score(SchematicObject s) => arg switch {
             "animation" => s.AnimationCount,
             "elevator" => s.LiftCount,
-            "outline" => s.ObjectFromId.Values.Sum(t => t && t.TryGetComponent<PrimitiveOutline>(out var outline) ? outline.Segments : 0),
-            _ => s.ObjectFromId.Count - 1 };
-        response = $"实例 {roots.Length} | 动画 {roots.Sum(s=>s.AnimationCount)} | 距离调频登记 {AnimationDistance.Count} | 整梯 {roots.Sum(s=>s.LiftCount)} | 描边边数 {PrimitiveOutline.Total} 累计跳过 {PrimitiveOutline.Skipped} | 预算 {SpawnFrameScheduler.Scale:P0}\n" +
+            _ => s.ObjectFromId.Count - 1 + s.DecorationNetIds.Count };
+        response = $"实例 {roots.Length} | 动画 {roots.Sum(s=>s.AnimationCount)} | 距离调频登记 {AnimationDistance.Count} | 整梯 {roots.Sum(s=>s.LiftCount)} | 预算 {SpawnFrameScheduler.Scale:P0}\n" +
             string.Join("\n",roots.Select(s=>(root:s,score:Score(s))).OrderByDescending(x=>x.score).Take(12).Select(x=>$"{x.root.Name} #{x.root.GetInstanceID()}  {x.score}"));
         return true;
     }

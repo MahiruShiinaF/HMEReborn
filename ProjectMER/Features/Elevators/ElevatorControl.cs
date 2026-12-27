@@ -1,5 +1,6 @@
 using Interactables.Interobjects;
 using Interactables.Interobjects.DoorUtils;
+using Interactables;
 using UnityEngine;
 using Player = LabApi.Features.Wrappers.Player;
 using Phase = Interactables.Interobjects.ElevatorChamber.ElevatorSequence;
@@ -16,7 +17,29 @@ public sealed partial class Elevator
     private Phase lastPhase;
     private ElevatorInput origin;
     private Player? caller;
+    internal void Forget(Player player)
+    {
+        if (ReferenceEquals(caller, player)) caller = null;
+    }
+    internal bool CanSleep => initialized && !closing && !dispatched && !waitingForOpen;
+    internal float WakeAt => pending.HasValue ? due :
+        queued.HasValue ? (float.IsFinite(openAt) ? openAt : due) : Math.Min(openAt, closeAt);
     internal bool AcceptQueue=>options.Queue && !car.IsReady && IsEnabled && !IsLocked;
+
+    internal bool PermitNative(ElevatorPanel panel, Player user)
+    {
+        if (!Available || !user.IsAlive || !car.IsReadyForUserInput) return false;
+        var landing = panel.GetComponentInParent<ElevatorDoor>();
+        int slot = !landing ? 2 : landing == doors[0] ? 0 : landing == doors[1] ? 1 : -1;
+        if (slot < 0) return false;
+        var door = landing ? landing : car.DestinationDoor;
+        var policy = new DoorPermissionsPolicy(options.Permissions[slot],options.All);
+        bool allowed = policy.CheckPermissions(user.ReferenceHub,door,out var callback);
+        var input = slot == 2 ? ElevatorInput.Cabin : slot == 0 ? ElevatorInput.Lower : ElevatorInput.Upper;
+        allowed = allowed && Emit(Kind.Call,car.NextLevel,input,user);
+        callback?.Invoke(door,allowed);
+        return allowed;
+    }
 
     internal bool Press(ElevatorDoor? landing,Player user)
     {
@@ -28,7 +51,10 @@ public sealed partial class Elevator
         var policy=new DoorPermissionsPolicy(options.Permissions[slot],options.All);
         bool permitted=policy.CheckPermissions(user.ReferenceHub,requester,out var callback);
         var input=slot==2?ElevatorInput.Cabin:slot==0?ElevatorInput.Lower:ElevatorInput.Upper;
-        bool accepted=permitted && Request(slot==2?1-car.DestinationLevel:slot,input,user);
+        // All three buttons switch floors when stopped. In transit only a
+        // landing can queue its own floor, never a duplicate of the destination.
+        int target=car.IsReadyForUserInput?1-car.DestinationLevel:slot;
+        bool accepted=permitted && Request(target,input,user);
         if(accepted)lastPress=Time.time;
         callback?.Invoke(requester,accepted);
         return accepted;
@@ -46,12 +72,18 @@ public sealed partial class Elevator
             return true;
         }
         if(queued.HasValue || !Emit(Kind.Call,floor,input,player))return false;
+        if (runtime.NativeGateB)
+        {
+            if (floor != car.DestinationLevel) car.ServerSetDestination(floor,false);
+            return true;
+        }
         if(floor==car.DestinationLevel)return Manual(true,input,player);
         return Begin(floor,input,player);
     }
 
     private bool Begin(int floor,ElevatorInput input,Player? player)
     {
+        runtime.Wake();
         pending=floor; origin=input; caller=player;
         waitingForOpen=false;
         openAt=closeAt=float.PositiveInfinity;
@@ -61,22 +93,9 @@ public sealed partial class Elevator
         Cancel(); return false;
     }
 
-    private bool Obstructed()
-    {
-        if(!options.AntiCrush)return false;
-        var door=car.DestinationDoor.transform;
-        foreach(var p in Player.List)
-        {
-            if(!p.IsAlive)continue;
-            var pos=door.InverseTransformPoint(p.Position);
-            if(Mathf.Abs(pos.z)<.62f && Mathf.Abs(pos.x)<1.35f && pos.y>-.3f && pos.y<2.8f)return true;
-        }
-        return false;
-    }
-
     private bool StartClosing()
     {
-        if(Obstructed() || !Emit(Kind.Close,car.DestinationLevel,origin,caller))return false;
+        if(!Emit(Kind.Close,car.DestinationLevel,origin,caller))return false;
         car.DestinationDoor.NetworkTargetState=false;
         closing=true; due=Time.time+.2f; timeout=Time.time+5;
         return true;
@@ -87,6 +106,7 @@ public sealed partial class Elevator
         if(!Available || !car.IsReadyForUserInput || dispatched)return false;
         if(!open && (pending.HasValue || closing))return false;
         if(open && !Emit(Kind.Open,car.DestinationLevel,input,player))return false;
+        runtime.Wake();
         Cancel();
         if(open)
         {
@@ -102,6 +122,7 @@ public sealed partial class Elevator
     private void ScheduleClose()
     {
         waitingForOpen=options.AutoClose && !IsOpen;
+        if(waitingForOpen) timeout=Time.time+6f;
         closeAt=options.AutoClose && !waitingForOpen ? Time.time+options.Hold : float.PositiveInfinity;
     }
     private void Cancel()
@@ -140,6 +161,7 @@ public sealed partial class Elevator
                 car.ServerSetDestination(options.Initial,false);
                 return;
             }
+            if (runtime.NativeGateB) return;
             ArrivalDoors();
             if(car.DestinationDoor.TargetState)ScheduleClose();
         }
@@ -153,17 +175,20 @@ public sealed partial class Elevator
                 closeAt=float.PositiveInfinity;
             }
             if(phase==Phase.Arriving)Emit(Kind.Approach,car.DestinationLevel);
-            if(phase==Phase.DoorOpening)ArrivalDoors();
+            if(phase==Phase.DoorOpening && !runtime.NativeGateB)ArrivalDoors();
             if(car.IsReady)
             {
                 Emit(Kind.Stop,car.DestinationLevel);
-                if(car.DestinationDoor.TargetState)ScheduleClose();
-                due=now+options.Hold;
+                if(!runtime.NativeGateB && car.DestinationDoor.TargetState)ScheduleClose();
+                // An immediate return call can arrive between stock Ready and
+                // this tick. Keep its close deadline; Hold would outlast timeout.
+                if(!runtime.HasOpenNativeCabin || !pending.HasValue && !closing)
+                    due=now+options.Hold;
             }
         }
         if(!Available)
         {
-            if(pending.HasValue || queued.HasValue || closing)Cancel();
+            if(pending.HasValue || queued.HasValue || closing || waitingForOpen || float.IsFinite(WakeAt))Cancel();
             return;
         }
         if(now>=openAt)
@@ -176,7 +201,17 @@ public sealed partial class Elevator
             }
         }
         if(!car.IsReadyForUserInput)return;
-        if(waitingForOpen && IsOpen)ScheduleClose();
+        if(waitingForOpen)
+        {
+            if(IsOpen)ScheduleClose();
+            else if(now>timeout)
+            {
+                // A lost door animation must not leave an immortal wait.
+                waitingForOpen=false;
+                runtime.Recovered();
+                if(car.DestinationDoor.TargetState)closeAt=now+options.Hold;
+            }
+        }
         if(queued.HasValue && now>=due && !float.IsFinite(openAt) && !waitingForOpen)
         {
             int next=queued.Value; queued=null;
@@ -184,11 +219,22 @@ public sealed partial class Elevator
             else caller=null;
             return;
         }
-        if(dispatched){ if(now>timeout)Cancel(); return; }
+        if(dispatched)
+        {
+            if(now>timeout)
+            {
+                dispatched=false;
+                Cancel();
+                ScheduleClose();
+                runtime.Recovered();
+            }
+            return;
+        }
         if(closing)
         {
-            if(now>timeout || car.DestinationDoor.TargetState || Obstructed())
+            if(now>timeout || car.DestinationDoor.TargetState)
             {
+                if(now>timeout)runtime.Recovered();
                 Cancel(); ScheduleClose();return;
             }
             if(now<due || !Shut(car.DestinationDoor) || !runtime.InnerDoorClosed)return;

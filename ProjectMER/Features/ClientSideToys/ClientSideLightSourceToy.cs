@@ -19,6 +19,19 @@ public sealed class ClientSideLightSourceToy : ClientSideAdminToy
     public float InnerSpotAngle { get; set; }
     protected override uint AssetID => PrefabManager.LightSource.netIdentity.assetId;
 
+    private ClientSideLightSourceToy? _cheap;
+    internal ClientSideLightSourceToy WithoutShadows(int copies)
+    {
+        float intensity = (float)Math.Min(float.MaxValue, (double)LightIntensity * copies);
+        if (_cheap != null && _cheap.LightIntensity == intensity) return _cheap;
+        var copy = (ClientSideLightSourceToy)MemberwiseClone();
+        copy.ResetMessage();
+        copy.LightIntensity = intensity;
+        copy.ShadowType = LightShadows.None;
+        copy.ShadowStrength = 0;
+        return _cheap = copy;
+    }
+
     public ClientSideLightSourceToy()
     {
         

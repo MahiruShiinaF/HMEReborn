@@ -6,13 +6,45 @@ namespace ProjectMER.Configs;
 
 public class Config
 {
+    [Description("自动优化地图中的纯装饰并按实测预制件耗时分帧。关闭后保留原有显式配置。")]
+    public bool AutoOptimization { get; set; } = true;
+
+    [Description("仅在已确认的不透明静态墙体完全遮挡远处装饰时隐藏。")]
+    public bool OccludeDecorations { get; set; } = true;
+    public bool DetailLod { get; set; } = true;
+    public bool StreamStaticLights { get; set; } = true;
+    public bool SleepDecorativeAnimations { get; set; } = true;
+    public bool ReuseStaticToys { get; set; } = true;
+    public bool PrewarmFrequentSchematics { get; set; } = true;
+
+    [Description("自动合并完整面相接且外观一致的装饰方块。")]
+    public bool MergeVisualCubes { get; set; } = true;
+
+    [Description("客户端物件队列每帧 Mirror 消息字节预算；0 关闭全局字节限制。")]
+    public int ClientToyBytesPerFrame { get; set; } = 32768;
+
+    [Description("单玩家每帧客户端物件 Mirror 消息字节预算；0 关闭单玩家字节限制。")]
+    public int ClientToyBytesPerPlayerFrame { get; set; } = 16384;
+
+    [Description("独立模型缓存目录，空值禁用磁盘缓存。")]
+    public string SchematicCacheDirectory { get; set; } = @"F:\SCPSL\HMER15\Cache\Schematics";
+
+    [Description("按玩家距离分批显示地图中的小型纯装饰。关闭后全部显示。")]
+    public bool StreamDecorations { get; set; } = true;
+
+    [Description("合并同父级静态盒碰撞；关闭可恢复独立碰撞。")]
+    public bool MergeStaticBoxColliders { get; set; } = true;
+
+    [Description("本机 SQL Server 实例（Windows 身份验证，数据库 HMERPerformance）。留空仅在内存学习。")]
+    public string PerformanceSqlInstance { get; set; } = @"(localdb)\HMER15";
+
     [Description("Reduce creation and send budgets when server frames exceed target duration.")]
     public bool AdaptiveSpawnBudget { get; set; } = true;
 
     [Description("Limit distant decorative animation sync when all observers are far. 0 disables.")]
     public int FarAnimationHz { get; set; } = 5;
 
-    [Description("Maximum active geometric outline segments. 0 disables the limit.")]
+    [Description("Legacy setting, ignored. Primitive outlines are disabled.")]
     public int OutlineEdgeLimit { get; set; } = 0;
 
     public bool DebugSchematicActions { get; set; } = false;
@@ -47,10 +79,10 @@ public class Config
 	[Description("Maximum transform updates per second on animated toys; zero uses native timing.")]
     public int AnimationSyncHz { get; set; } = 15;
 
-	[Description("Native lifts at smoothing 255: temporary server-wide frame and Mirror send rate during motion on small test servers (up to 8 connections). 0 disables, maximum 240 Hz.")]
-	public int NativeLiftMotionHz { get; set; } = 0;
+    [Description("Legacy setting retained for compatibility. Lifts no longer change global frame or network rates.")]
+    public int NativeLiftMotionHz { get; set; } = 0;
 
-    [Description("Maximum exterior pose updates per second within 40 metres of a native lift. Riders and critical transfers bypass. 0 keeps native frame cadence.")]
+    [Description("Maximum exterior pose updates per second within 15 metres of a native lift. Riders and critical transfers bypass. 0 keeps native frame cadence.")]
     public int NativeLiftObserverHz { get; set; } = 0;
 
 	[Description("Maximum schematic blocks to create in one server frame during async loading.")]
@@ -62,7 +94,7 @@ public class Config
 	[Description("Maximum map objects to create before yielding a frame during asynchronous map loading.")]
 	public int MapSpawnBatchSize { get; set; } = 16;
 
-	[Description("Global client-only toy spawn sends per frame, including outline edges and late joiners.")]
+	[Description("Global client-only toy spawn sends per frame, including late joiners.")]
 	public int ClientToySendsPerFrame { get; set; } = 256;
 
 	[Description("Enables console-only experimental independent-elevator commands for isolated testing. Keep disabled on production servers.")]

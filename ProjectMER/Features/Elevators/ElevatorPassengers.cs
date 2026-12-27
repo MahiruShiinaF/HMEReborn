@@ -15,18 +15,14 @@ internal sealed class ElevatorPassengers
 	private static readonly HashSet<Player> Riding = [];
 	private readonly List<Rider> _riders = [];
 	private readonly List<Move> _moves = [];
-	private readonly Transform[] _landings;
-	private readonly Transform[] _cabinDoors;
 	private readonly List<PrimitiveObjectToy> _decks = [];
 	private readonly Transform _carrier;
 
 	internal int Count => _riders.Count;
 
-	internal ElevatorPassengers(Transform carrier, Transform cabin, Transform[] landings, Transform[] cabinDoors)
+	internal ElevatorPassengers(Transform carrier, Transform cabin)
 	{
 		_carrier = carrier;
-		_landings = landings;
-		_cabinDoors = cabinDoors;
 		foreach (var toy in cabin.GetComponentsInChildren<PrimitiveObjectToy>())
 		{
 			// Only actual collidable slabs below or at the cabin origin, never the roof or loose landings.
@@ -69,36 +65,6 @@ internal sealed class ElevatorPassengers
 			gap = body.min.y - deck.position.y - Mathf.Abs(size.y) * .5f;
 			if (ElevatorContact.IsOnDeck(local.x, local.z, Mathf.Abs(size.x) * .5f, Mathf.Abs(size.z) * .5f, gap, riding))
 				return true;
-		}
-		return false;
-	}
-
-	private bool AtDoor(Transform door, Bounds body)
-	{
-		if (!door) return false;
-		Vector3 center = door.position;
-		Vector3 local = Quaternion.Inverse(door.rotation) * (body.center - center);
-		// Landing anchors can be authored at the sill or the centre of a door.
-		// A deck at another stop must never redefine the height of this doorway.
-		float sill = center.y;
-		if (_decks.Count > 0 && _decks[0])
-		{
-			float deckY = _decks[0].transform.position.y;
-			if (center.y - deckY is >= -.3f and <= 1.6f) sill = deckY;
-		}
-		float radius = Mathf.Max(body.extents.x, body.extents.z);
-		float width = Mathf.Clamp(Mathf.Abs(door.lossyScale.x), .5f, 4f);
-		return ElevatorContact.IntersectsDoor(local.x, local.z, width, body.min.y - sill, body.max.y - sill, radius);
-	}
-
-	internal bool Blocked(int level)
-	{
-		foreach (var player in Player.ReadyList)
-		{
-			if (!TryGetBody(player, out var body)) continue;
-			if (AtDoor(_landings[level], body)) return true;
-			foreach (var door in _cabinDoors)
-				if (AtDoor(door, body)) return true;
 		}
 		return false;
 	}

@@ -88,6 +88,10 @@ public class MapEditorObject : MonoBehaviour
 	public void Destroy()
 	{
 		try { IndicatorObject.TryDestroyIndicator(this); }
-		finally { Destroy(gameObject); }
+		finally
+		{
+			try { if (TryGetComponent<SchematicObject>(out var root)) root.Recycle(); }
+			finally { Destroy(gameObject); }
+		}
 	}
 }

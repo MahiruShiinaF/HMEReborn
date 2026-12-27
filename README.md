@@ -1,11 +1,16 @@
-# HMEReborn v0.1.0-beta · 服务端源码
+# HMEReborn v1.0.15
 
-SCP:SL 15 Beta 专用服务器 Managed、LabAPI 2.0.0、.NET SDK 11 与 PowerShell 7。
+Server plugin for SCP:SL 15 / LabAPI 2.0 / .NET Framework 4.8. Derived from Michal78900 and Smer4k. See NOTICE.md for attribution and dependency versions.
 
-运行：
-./Get-Dependencies.ps1
-./Build.ps1 -GameManaged '路径/SCPSL_Data/Managed' -Cecil '路径/Mono.Cecil.dll'
+## Install
 
-也可使用 -CompileRefs 指向匹配的 Mirror 和 Northwood.SCPSL 编译引用。Build.ps1 用 Mono.Cecil 临时生成所需编译引用，不改写游戏目录。输出位于 ProjectMER/bin/Release/net48/HMEReborn.dll。只部署 HMEReborn.dll，编译引用不用于运行。
+For a fresh installation run ./Get-Dependencies.ps1 with PowerShell 7. Copy the DLLs from deps into LabAPI/dependencies, then place HMEReborn.dll in the LabAPI plugin directory for your port. Do not load ProjectMER.dll alongside it. Existing maps and schematics remain under LabAPI/configs/ProjectMER. Restart and check the version. See RELEASE.en.md for configuration and verification.
 
-程序名 HMEReborn，版本 v0.1.0-beta，C# 内部命名空间 ProjectMER。依赖版本见 dependencies.json。
+## Build from the source archive
+
+Use PowerShell 7, a current .NET SDK and Mono.Cecil 0.11.5. Supply your own compatible dedicated server Managed directory. Run from the extracted source root:
+
+    ./Get-Dependencies.ps1
+    ./Build.ps1 -GameManaged 'PATH/SCPSL_Data/Managed' -Cecil 'PATH/Mono.Cecil.dll'
+
+Output: ProjectMER/bin/Release/net48/HMEReborn.dll. Generated compile references stay under obj and are not runtime dependencies.

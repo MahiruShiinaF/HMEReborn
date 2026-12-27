@@ -18,7 +18,11 @@ public class ActionOnEventHandlers : CustomEventsHandler
 	public override void OnServerLczDecontaminationStarted() => Timing.RunCoroutine(HandleActionList(Config.OnLczDecontaminationStarted));
 	public override void OnWarheadStarted(WarheadStartedEventArgs ev) => Timing.RunCoroutine(HandleActionList(Config.OnWarheadStarted));
 	public override void OnWarheadStopped(WarheadStoppedEventArgs ev) => Timing.RunCoroutine(HandleActionList(Config.OnWarheadStopped));
-	public override void OnWarheadDetonated(WarheadDetonatedEventArgs ev) => Timing.RunCoroutine(HandleActionList(Config.OnWarheadDetonated));
+	public override void OnWarheadDetonated(WarheadDetonatedEventArgs ev)
+	{
+		Features.Elevators.NativeLiftRuntime.AfterDetonation();
+		Timing.RunCoroutine(HandleActionList(Config.OnWarheadDetonated));
+	}
 
 	private IEnumerator<float> HandleActionList(List<string> list)
 	{

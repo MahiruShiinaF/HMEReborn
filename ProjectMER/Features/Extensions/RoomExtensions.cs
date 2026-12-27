@@ -29,6 +29,9 @@ public static class RoomExtensions
 		FacilityZone facilityZone = (FacilityZone)Enum.Parse(typeof(FacilityZone), split[0], true);
 		RoomShape roomShape = (RoomShape)Enum.Parse(typeof(RoomShape), split[1], true);
 		ExtendedRoomName roomName = (ExtendedRoomName)Enum.Parse(typeof(ExtendedRoomName), split[2], true);
+        // Only the surface Gate A was serialized as Hcz953 by the Dec 20 scene.
+        if (facilityZone == FacilityZone.Surface && roomName == ExtendedRoomName.Hcz953)
+            roomName = ExtendedRoomName.SzGateA;
 
         return ListPool<Room>.Shared.Rent(Room.List.Where(x =>
             x.Base != null && x.Zone == facilityZone && x.Shape == roomShape && x.GetExtendedRoomName() == roomName));
@@ -74,6 +77,17 @@ public static class RoomExtensions
 	public static ExtendedRoomName GetExtendedRoomName(this Room room)
 	{
 		var name = (ExtendedRoomName)room.Name;
+        // The Dec 20 surface scene still stores the four pre-Hcz953 enum ordinals.
+        // Match only known surface objects; never shift other rooms by a numeric offset.
+        if (room.Zone == FacilityZone.Surface)
+            return room.GameObject.name switch
+            {
+                "SZ_GATE_A" => ExtendedRoomName.SzGateA,
+                "SZ_GATE_B" => ExtendedRoomName.SzGateB,
+                "SZ_CASSIE_ROOM" => ExtendedRoomName.SzCassie,
+                "SZ_GARAGE" => ExtendedRoomName.SzGarage,
+                _ => name
+            };
 		if (name != ExtendedRoomName.Unnamed)
 			return name;
 

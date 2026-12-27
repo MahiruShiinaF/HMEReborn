@@ -191,6 +191,7 @@ public static class MapUtils
 
 	private static void ReplaceMap(MapSchematic map, bool defer)
 	{
+		if (LoadedMaps.TryGetValue(map.Name, out var previous)) map.RetainVisuals(previous);
 		bool replacing = UnloadMap(map.Name);
 		LoadedMaps.Add(map.Name, map);
 		map.Reload(defer || replacing);
@@ -275,16 +276,12 @@ public static class MapUtils
 	public static SchematicObjectDataList GetSchematicDataByName(string folderPath, string schematicName)
 		=> ReadSchematic(ResolveSchematic(folderPath, schematicName));
 
-	// Keep loose-file migration on the main thread. Concurrent requests only read the resolved file.
+	// Resolve both layouts without creating directories or moving source assets.
 	internal static FileInfo ResolveSchematic(string folder, string name)
 	{
 		string dir = Path.Combine(folder, name);
 		string path = Path.Combine(dir, name + ".json");
-		if (!File.Exists(path) && File.Exists(dir + ".json"))
-		{
-			Directory.CreateDirectory(dir);
-			File.Move(dir + ".json", path);
-		}
+		if (!File.Exists(path) && File.Exists(dir + ".json")) path = dir + ".json";
 
 		var file = new FileInfo(path);
 		if (file.Exists) return file;
@@ -297,9 +294,11 @@ public static class MapUtils
 
 	private static SchematicObjectDataList DecodeSchematic(FileInfo file)
 	{
-		var data = JsonSerializer.Deserialize<SchematicObjectDataList>(File.ReadAllText(file.FullName));
-		if (data?.Blocks == null) throw new InvalidDataException($"Missing Blocks in {file.Name}");
-		data.Path = file.DirectoryName!;
+		var data = Performance.SchematicCache.Decode(file);
+		// Keep the legacy logical directory for model identity and optional sidecars.
+		string name = Path.GetFileNameWithoutExtension(file.Name);
+		data.Path = string.Equals(file.Directory!.Name, name, StringComparison.OrdinalIgnoreCase)
+			? file.DirectoryName! : Path.Combine(file.DirectoryName!, name);
 		return data;
 	}
 
