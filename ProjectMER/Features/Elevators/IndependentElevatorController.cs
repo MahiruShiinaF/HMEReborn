@@ -52,12 +52,12 @@ public sealed class IndependentElevatorController
 	}
 
 	public int PassengerCount => _passengers?.Count ?? 0;
-	public bool IsDoorBlocked { get; private set; }
+	public bool IsDoorBlocked => false;
 
-	internal void BindPassengers(Transform cabin, Transform[] landings, Transform[] cabinDoors)
+	internal void BindPassengers(Transform cabin)
 	{
 		_passengers?.Release();
-		_passengers = new ElevatorPassengers(Carrier.transform, cabin, landings, cabinDoors);
+		_passengers = new ElevatorPassengers(Carrier.transform, cabin);
 	}
 
 	internal bool Rebase(Vector3 position, Quaternion rotation, float[] heights)
@@ -244,7 +244,6 @@ public sealed class IndependentElevatorController
 
 		controller._disposed = true;
 		controller._passengers?.Release();
-		controller.IsDoorBlocked = false;
 		Active.Remove(controller);
 		if (controller.Carrier != null)
 			NetworkServer.Destroy(controller.Carrier.gameObject);
@@ -322,8 +321,7 @@ public sealed class IndependentElevatorController
 		int previousFloor = StateMachine.CurrentFloor;
 		float previousY = StateMachine.PositionY;
 		bool wasMoving = StateMachine.State == IndependentElevatorState.Moving;
-		IsDoorBlocked = !wasMoving && _passengers?.Blocked(StateMachine.CurrentFloor) == true;
-		StateMachine.TickWithDoorSensor(Math.Max(0f, now - _lastTickTime), IsDoorBlocked);
+		StateMachine.TickToArrival(Math.Max(0f, now - _lastTickTime));
 		_lastTickTime = now;
 		ApplyDoors(previousFloor);
 

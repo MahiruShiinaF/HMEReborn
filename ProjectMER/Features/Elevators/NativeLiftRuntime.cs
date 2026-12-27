@@ -1,4 +1,5 @@
 using System.Reflection;
+using Watch = System.Diagnostics.Stopwatch;
 using AdminToys;
 using Interactables.Interobjects;
 using Mirror;
@@ -8,6 +9,7 @@ using RelativePositioning;
 using UnityEngine;
 using Player = LabApi.Features.Wrappers.Player;
 using Object = UnityEngine.Object;
+using ProjectMER.Performance;
 
 namespace ProjectMER.Features.Elevators;
 
@@ -38,18 +40,39 @@ internal sealed partial class NativeLiftRuntime : IDisposable
     private readonly LiftObserverSchedule _schedule;
     private readonly ElevatorDoor[] _doors = new ElevatorDoor[2];
     private ElevatorChamber? _cabin;
-    private CabinLeaves? _leaves;
-    internal bool InnerDoorClosed => (_leaves == null || _leaves.Closed) &&
-        (!_use914 || (_inner && !_inner!.TargetState && _inner.GetExactState() <= .001f));
+    private int _innerSampleFrame = -1;
+    private float _innerFraction;
+    private float InnerFraction
+    {
+        get
+        {
+            int frame = Time.frameCount;
+            if (_innerSampleFrame != frame)
+            {
+                _innerFraction = _inner!.GetExactState();
+                _innerSampleFrame = frame;
+            }
+            return _innerFraction;
+        }
+    }
+    private bool _alwaysOpenCabinDoor;
+    internal bool HasOpenNativeCabin => _alwaysOpenCabinDoor;
+    private ElevatorGroup _clientDoorGroup;
+    internal bool InnerDoorClosed => _alwaysOpenCabinDoor ||
+        (!_use914 || (_inner && !_inner!.TargetState && InnerFraction <= .001f));
     private bool _disposed;
-    internal string Describe() => $"group={(int)_group} net={(_cabin ? _cabin!.netId : 0)} mode={(_stable ? "stable" : "dynamic")} sequence={(_cabin ? _cabin!.CurSequence.ToString() : "released")} riders={_routeRiderOffsets.Count} observers={(_cabin ? _cabin!.netIdentity.observers.Count : 0)} route={_route?.Length ?? 2}";
+    internal long HudTicks { get; private set; }
+    internal string HudState => _cabin ? $"{_cabin!.CurSequence}  ·  {(Sleeping ? "休眠" : "活动")}" : "已释放";
+    internal string HudRoute => $"站点 {_route?.Length ?? 2}  ·  乘客 {_routeRiderOffsets.Count}  ·  观察 {(_cabin ? _cabin!.netIdentity.observers.Count : 0)}";
+    internal string PerformanceKey => _cabin && ElevatorPerformanceOptimization.FromAsset(_cabin!.netIdentity.assetId) is { } key
+        ? key : "EPO:NativeLift";
+    internal string Describe() => $"group={(int)_group} net={(_cabin ? _cabin!.netId : 0)} mode={(_stable ? "stable" : "dynamic")} sequence={(_cabin ? _cabin!.CurSequence.ToString() : "released")} riders={_routeRiderOffsets.Count} sleeping={Sleeping} observers={(_cabin ? _cabin!.netIdentity.observers.Count : 0)} route={_route?.Length ?? 2}";
     internal IEnumerable<uint> NetworkIds()
     {
         if (_cabin) yield return _cabin!.netId;
         if (_inner) yield return _inner!.netId;
         if (_rideFrame) yield return _rideFrame!.netId;
         foreach (var door in _doors) if (door) yield return door.netId;
-        if (_leaves != null) foreach (uint id in _leaves.NetworkIds()) yield return id;
     }
 
     private readonly bool _stable;
@@ -69,11 +92,13 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         var toy = _rideFrame = Object.Instantiate(PrefabManager.Waypoint, bounds.Origin, cab.transform.rotation);
         toy.NetworkIsStatic = false;
         toy.NetworkVisualizeBounds = false;
-        toy.NetworkMovementSmoothing = 0;
+        toy.NetworkMovementSmoothing = _rideSmoothing;
         toy.NetworkBoundsSize = 2f * bounds.Extents;
         // Inside the cabin this distance score must beat ElevatorWaypoint's -1.
         toy.NetworkPriority = bounds.Extents.magnitude + 1f;
         toy.syncInterval = 0f;
+        toy.NetworkPosition = toy.transform.position;
+        toy.NetworkRotation = toy.transform.rotation;
         NetworkServer.Spawn(toy.gameObject);
         var frame = toy.GetComponent<AdminToyWaypoint>();
         frame.Priority = toy.NetworkPriority;
@@ -103,6 +128,17 @@ internal sealed partial class NativeLiftRuntime : IDisposable
     private static readonly FieldInfo? TravelTime=typeof(ElevatorChamber).GetField("_travelTime",
         BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
     private static readonly Dictionary<ElevatorChamber,NativeLiftRuntime> Routed=new();
+    private static readonly Dictionary<ElevatorChamber,NativeLiftRuntime> AlwaysOpenNative=new();
+
+    [HarmonyLib.HarmonyPatch(typeof(StandardElevatorChamber), "SetInnerDoor")]
+    private static class KeepExposedCabinDoorsOpen
+    {
+        private static void Prefix(StandardElevatorChamber __instance, ref bool __0)
+        {
+            if (!__0 && AlwaysOpenNative.ContainsKey(__instance)) __0 = true;
+        }
+    }
+
     // Last valid FPC sample, used only for bounded escape recovery.
     private readonly record struct RiderState(IFpcRole Role, Vector3 Offset);
     private readonly Dictionary<Player,RiderState> _routeRiderOffsets = new();
@@ -121,6 +157,11 @@ internal sealed partial class NativeLiftRuntime : IDisposable
     private float[]? _length;
     private Quaternion _fromRotation, _toRotation;
     private float _straightMeters;
+    private int _segment = 1;
+    private bool _turns, _inTransit;
+    private float _checkColliders;
+    private int _lastSearch = -1;
+    private float _boardingUntil;
 
     private void Plan(Vector3[] route, Quaternion a, Quaternion b, float lead)
     {
@@ -133,6 +174,7 @@ internal sealed partial class NativeLiftRuntime : IDisposable
                 throw new InvalidDataException("电梯路径点重复或数值无效。");
             _length[i] = _length[i-1]+d;
         }
+        _turns = !a.Equals(b);
         _fromRotation = a;
         _toRotation = b;
         _straightMeters = lead;
@@ -140,19 +182,22 @@ internal sealed partial class NativeLiftRuntime : IDisposable
 
     private void Follow(ElevatorChamber cab, out Vector3 position, out Quaternion rotation)
     {
-        float t=Mathf.Clamp01(cab.AbsoluteProgress);
+        // Match the native arrival clock, which subtracts server lag before opening.
+        float t = Mathf.Clamp01(cab.SequenceElapsed / Mathf.Max(.01f, _duration / _speed - _serverLag));
         float p=t<=.5f?OutsideCurve.Evaluate(t):1f-OutsideCurve.Evaluate(1f-t);
         if(cab.DestinationDoor==_doors[0]) p=1f-p;
         var lengths=_length!;
         float d=p*lengths[lengths.Length-1];
-        int i=1;
-        while(i<lengths.Length-1&&lengths[i]<d) i++;
+        int i=_segment;
+        while(i<lengths.Length-1 && lengths[i]<d) i++;
+        while(i>1 && lengths[i-1]>d) i--;
+        _segment=i;
         position=Vector3.Lerp(_route![i-1],_route[i],Mathf.InverseLerp(lengths[i-1],lengths[i],d));
         // Distance along the path, including manual bends. Reserve room for a
         // continuous turn on short trips rather than snapping at the midpoint.
         float total = lengths[lengths.Length-1];
-        float turn = PMER.Lifts.LiftRouteGeometry.Turn(p,total,_straightMeters);
-        rotation = Quaternion.Slerp(_fromRotation, _toRotation, turn);
+        rotation = _turns ? Quaternion.Slerp(_fromRotation, _toRotation,
+            PMER.Lifts.LiftRouteGeometry.Turn(p,total,_straightMeters)) : _fromRotation;
         if (_swayMeters > 0f && t > 0f && t < 1f)
         {
             float envelope = Mathf.SmoothStep(0f, 1f, Mathf.Min(t, 1f - t) * 6f);
@@ -191,7 +236,7 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         _candidateFrame = frame;
     }
 
-    private static void ReleaseCandidates()
+    internal static void ReleaseCandidates()
     {
         if (_candidateFrame == -1) return;
         Candidates.Clear();
@@ -202,7 +247,8 @@ internal sealed partial class NativeLiftRuntime : IDisposable
     private void CaptureRouteRiders(ElevatorChamber cab)
     {
         long measurement = NativeLiftMetrics.BeginCapture();
-        SampleCandidates();
+        _routeTicks = 0;
+        long start = measurement != 0 || ((_sample+1) & 7) == 0 ? Watch.GetTimestamp() : 0;
         var bounds = cab.WorldspaceBounds;
         var origin = bounds.Origin;
         // Allow for movement between different cabins' Update calls.
@@ -213,8 +259,21 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         // For everyone else, reject distant samples before a dictionary lookup.
         foreach (var entry in _routeRiderOffsets)
             CaptureCandidate(cab,bounds,entry.Key,entry.Value);
+        // Boarding and tracked riders stay frame-accurate. After the cabin is
+        // sealed, share a 10 Hz search for newcomers across moving lifts.
+        float now = Time.unscaledTime;
+        int rate = _routeRiderOffsets.Count == 0 ? (LiftScheduler.Pressure > 0 ? 3 : 5) : 10;
+        int window = Mathf.FloorToInt(now * rate + ((int)_group & 3) * .25f);
+        if (_lastSearch < 0) _boardingUntil = now + .35f;
+        bool search = now < _boardingUntil || window != _lastSearch || _riders.Count != _routeRiderOffsets.Count;
+        if (search)
+        {
+            _lastSearch = window;
+            SampleCandidates();
+        }
         int checks;
-        if (_useGrid && radius < 64f)
+        if (!search) checks = _routeRiderOffsets.Count;
+        else if (_useGrid && radius < 64f)
         {
             CandidateGrid.Collect(origin.x,origin.y,origin.z,radius,_nearby);
             foreach (int i in _nearby)
@@ -235,6 +294,8 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         _routeRiderOffsets.Clear();
         foreach (var (player, state) in _riders)
             _routeRiderOffsets.Add(player, state);
+        if (start != 0) _routeTicks = Watch.GetTimestamp() - start;
+        if (Profile != null) { Profile.Ticks += _routeTicks; Profile.Checks += checks; }
         NativeLiftMetrics.EndCapture(measurement,checks);
     }
 
@@ -256,9 +317,18 @@ internal sealed partial class NativeLiftRuntime : IDisposable
 
         // Retain the last valid point for a bounded escape between physics ticks.
         if (ReferenceEquals(previous.Role, role) &&
-            module.Motor.ReceivedPosition.WaypointId == RiderWaypoint(cab) &&
+            SameRide(module, cab) &&
             (feet - cab.transform.TransformPoint(previous.Offset)).sqrMagnitude <= 4f * bounds.Extents.sqrMagnitude)
             _riders.Add((player, previous));
+    }
+
+    // During a physics slip the received position can still reference the
+    // previous frame. Only recover an already tracked player on this waypoint.
+    private bool SameRide(FirstPersonMovementModule module, ElevatorChamber cab)
+    {
+        byte waypoint = RiderWaypoint(cab);
+        return module.Motor.ReceivedPosition.WaypointId == waypoint ||
+               module.RelativePosition.WaypointId == waypoint;
     }
 
     private void ClearRouteRiders()
@@ -266,6 +336,7 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         _riders.Clear();
         _routeRiderOffsets.Clear();
         _nearby.Clear();
+        _lastSearch = -1;
     }
 
     // Only inspect the final pose after ElevatorWaypoint and the motor have run.
@@ -279,10 +350,11 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             var module = role.FpcModule;
             var current = module.Position;
             if (bounds.Contains(current) || module.Noclip.RecentlyActive ||
-                module.Motor.ReceivedPosition.WaypointId != RiderWaypoint(cab)) continue;
+                !SameRide(module, cab)) continue;
             var target = cab.transform.TransformPoint(state.Offset);
             if (!bounds.Contains(target) || (current - target).sqrMagnitude > 4f * bounds.Extents.sqrMagnitude) continue;
             NativeLiftMetrics.Carry(true);
+            if (Profile != null) Profile.Repairs++;
             player.Position = target;
         }
         _riders.Clear();
@@ -308,9 +380,9 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             typeof(ElevatorChamber).Assembly.GetTypes().Where(t=>typeof(ElevatorChamber).IsAssignableFrom(t))
             .Select(t=>HarmonyLib.AccessTools.DeclaredMethod(t,"UpdateMovement",new[]{typeof(float),typeof(bool)}))
             .Where(m=>m!=null && !m.IsAbstract);
-        private static void Postfix(ElevatorChamber __instance)
+        private static void Postfix(ElevatorChamber __instance, float __0, bool __1)
         {
-            if(!Routed.TryGetValue(__instance,out var lift)) return;
+            if(!Routed.TryGetValue(__instance,out var lift) || !lift._running) return;
             if (__instance.CurSequence is not (ElevatorChamber.ElevatorSequence.MovingAway or ElevatorChamber.ElevatorSequence.Arriving) ||
                 __instance.PreviousLevel==__instance.DestinationLevel)
             {
@@ -318,23 +390,69 @@ internal sealed partial class NativeLiftRuntime : IDisposable
                 return;
             }
             var t = __instance.transform;
-            lift.Follow(__instance, out var position, out var rotation);
-            t.SetPositionAndRotation(position, rotation);
+            long started = lift._routeTicks != 0 ? Watch.GetTimestamp() : 0;
+            var position = t.position;
+            var rotation = t.rotation;
+            if (lift._route != null)
+            {
+                lift.Follow(__instance, out position, out rotation);
+                t.SetPositionAndRotation(position, rotation);
+            }
+            else if (lift._smoothVerticalRide && !__1)
+            {
+                // Departure uses LerpUnclamped. SL15's tangent above 3 makes
+                // the car back up slightly before it starts moving forward.
+                float origin = lift._doors[__instance.PreviousLevel].TargetPosition.y;
+                if (__instance.GoingUp ? position.y < origin : position.y > origin)
+                {
+                    position.y = origin;
+                    t.position = position;
+                }
+            }
             if (lift._inner)
                 lift._inner!.transform.SetPositionAndRotation(t.position + rotation * lift._innerOffset, rotation);
             lift.MoveRideFrame(position, rotation);
+            if (started != 0)
+            {
+                long ticks = Watch.GetTimestamp() - started;
+                lift._routeTicks += ticks;
+                if (lift.Profile != null) lift.Profile.Ticks += ticks;
+            }
         }
 
-        private static void Prefix(ElevatorChamber __instance)
+        private static void Prefix(ElevatorChamber __instance, ref float __0, ref bool __1)
         {
-            if (Routed.TryGetValue(__instance, out var lift) &&
+            if (Routed.TryGetValue(__instance, out var lift) && lift._running &&
                 __instance.CurSequence is (ElevatorChamber.ElevatorSequence.MovingAway or ElevatorChamber.ElevatorSequence.Arriving) &&
                 __instance.PreviousLevel != __instance.DestinationLevel)
+            {
                 lift.CaptureRouteRiders(__instance);
+                // SL changes phase only AFTER sampling the outgoing curve.
+                // Pass the overshoot to the native incoming curve on this tick,
+                // before SL measures the delta and notifies either waypoint.
+                if (lift._smoothVerticalRide && !__1 && __0 > 1f)
+                {
+                    __0 = Mathf.Clamp01((__0 - 1f) * lift._splitRatio);
+                    __1 = true;
+                }
+            }
         }
     }
+    private float _serverLag;
     private readonly float _swayMeters;
+    private bool _smoothVerticalRide;
+    private float _splitRatio;
 
+    private byte _requestedSmoothing;
+
+    private void ConfigureVerticalRide()
+    {
+        // SL15 lerps with clamp01(dt * smoothing * .3). At 60 fps 255 snaps
+        // to each packet. Cap each render-step correction near one third.
+        int rate = Mathf.Clamp(Mathf.CeilToInt(1f / (.3f * .052f)), 48, 255);
+        _rideSmoothing = (byte)Math.Min((int)_requestedSmoothing, rate);
+        if (_rideFrame) _rideFrame!.NetworkMovementSmoothing = _rideSmoothing;
+    }
 
     private NativeLiftRuntime(bool stable, float swayMm, Vector3 bend, LiftOptions settings)
     {
@@ -343,7 +461,7 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         if(settings.Mode!="Independent")
         {
             _group=settings.Group;
-            _schedule=new LiftObserverSchedule((int)_group);
+            _schedule=new LiftObserverSchedule((int)_group, LiftScheduler.AllowRemote);
             if(!Reserved.Add(_group))throw new InvalidOperationException("该原版组已被接管。");
             return;
         }
@@ -355,7 +473,7 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             if (Enum.IsDefined(typeof(ElevatorGroup), candidate) || Reserved.Contains(candidate) ||
                 ElevatorChamber.TryGetChamber(candidate, out _) || ElevatorDoor.GetDoorsForGroup(candidate).Any())
                 continue;
-            _schedule = new LiftObserverSchedule(i);
+            _schedule = new LiftObserverSchedule(i, LiftScheduler.AllowRemote);
             Reserved.Add(candidate);
             _group = candidate;
             return;
@@ -373,6 +491,7 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             "Elevator Gate A Chamber" => (2731931609u, "Elevator Door Gate A", 3491221603u),
             "DiagonalCargoElevator_GateB" => (3241267286u, "Diagonal Cargo Elevator Door", 1196041917u),
             "ElevatorChamberCargo" => (1323017091u, "Cargo Elevator Door", 1886941126u),
+            "ElevatorChamber953" => (2126168180u, "Cargo Elevator Door", 1886941126u),
             "ElevatorChamberNuke" => (912031041u, "Nuke Elevator Door", 691108850u),
             "ElevatorChamber" => (2588580243u, "Elevator Door", 3404893689u),
             "Scp914ElevatorChamber" => (1939239137u, "Elevator Door", 3404893689u),
@@ -386,16 +505,15 @@ internal sealed partial class NativeLiftRuntime : IDisposable
 
         var door = Model(doorId, doorPrefab);
         var cab = Model(cabinId, cabinPrefab);
-        if (use914 && (cabinPrefab is "Scp914ElevatorChamber" or "MiniwaveElevator-chamber"))
-            throw new InvalidDataException("SCP-914 电梯和 Miniwave 升降台不能应用 914 内门选项。");
-        if (stable && doorId != 3404893689u)
-            throw new InvalidDataException("StableCabinView 仅支持普通门的直梯。");
+        if (use914 && cabinPrefab == "MiniwaveElevator-chamber")
+            throw new InvalidDataException("Miniwave 升降台不能应用 914 内门选项。");
         if(settings.Mode=="ReuseFreeGroup" && (door.GetComponent<ElevatorDoor>().Group!=settings.Group ||
             ElevatorChamber.TryGetChamber(settings.Group,out _) || ElevatorDoor.GetDoorsForGroup(settings.Group).Count!=0))
             throw new InvalidOperationException("复用要求门的默认组匹配且原轿厢及层门均已释放。");
-        if(settings.Mode!="Independent" && cabinPrefab=="Scp914ElevatorChamber")
-            throw new InvalidDataException("不接管 914。");
-        var lift = new NativeLiftRuntime(stable, swayMm, bend,settings) { _use914 = use914, _manual = manual };
+        bool exposedNativeCabin = cabinPrefab is "Elevator Gate A Chamber" or "ElevatorChamberNuke" or "ElevatorChamberCargo";
+        var lift = new NativeLiftRuntime(stable, swayMm, bend,settings)
+            { _use914 = use914 && !exposedNativeCabin && cabinPrefab != "ElevatorChamber953",
+              _alwaysOpenCabinDoor = exposedNativeCabin, _manual = manual };
         try
         {
             lift.Spawn(door, cab, lower, upper, rotation, upperRotation, smoothing, points, speed);
@@ -432,14 +550,21 @@ internal sealed partial class NativeLiftRuntime : IDisposable
                 var d = _doors[i] = obj.GetComponent<ElevatorDoor>();
                 field.SetValue(d, _group);
                 if (d.Group != _group) throw new InvalidOperationException("Door group not set");
+                PositionGateBPanel(d,i,d.transform.TransformPoint(offset));
                 var leg = travel + (i == 0 ? 2f : -2f) * _bend;
                 FitTravel(d, Quaternion.Inverse(facing) * leg);
-                if (i == 0 && door.assetId == 3491221603u) FitGateHeadroom(d, upper.y - lower.y);
+                if (i == 0 && door.assetId == 3491221603u) FitGateHeadroom(d, upper);
                 Activate(d);
+                // Map doors ignore state changes for their first 255 frames. A
+                // runtime landing may already be open and accept its first call
+                // inside that window, leaving the close transition undetected.
+                if (_alwaysOpenCabinDoor) LandingWarmup.SetValue(d, (byte)0);
             }
             var chamber = replace ? _cabin!.gameObject : Object.Instantiate(cab.gameObject, _doors[0].TargetPosition, rotation, stage.transform);
             _cabin = chamber.GetComponent<ElevatorChamber>();
             _duration=(float)TravelTime!.GetValue(_cabin);
+            _serverLag = (float)ChamberField("_serverLagCompensation").GetValue(_cabin);
+            _clock = typeof(ElevatorChamber).GetField("_sequenceStopwatch", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(_cabin) as Watch;
             _speed=speed;
             if (speed!=1f)
             {
@@ -453,30 +578,53 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             var path = PMER.Lifts.LiftRouteGeometry.Build(from,to,lower,upper,rotation,upperRotation,
                 door.assetId == 1196041917u, door.assetId == 3404893689u, _manual, _bend, points, out float lead,
                 door.assetId == 3491221603u);
-            if (replace || _stable || turns || path.Length > 2)
+            _smoothVerticalRide = cab.assetId is 912031041u or 1323017091u;
+            // Only the two exposed vertical cabins interpolate the passenger
+            // waypoint on clients. Keep the same value on health-check respawn.
+            _requestedSmoothing = smoothing;
+            if (_smoothVerticalRide)
+            {
+                float split = (float)ChamberField("_teleportRelativeTime").GetValue(_cabin);
+                if (!(split > 0f && split < 1f))
+                    throw new InvalidDataException("原版垂直电梯分段时间无效。");
+                _splitRatio = split / (1f - split);
+                ConfigureVerticalRide();
+            }
+            if (!_smoothVerticalRide && (replace || _stable || turns || path.Length > 2))
             {
                 Plan(path,rotation,upperRotation,lead);
                 Routed.Add(_cabin, this);
             }
+            else if (_smoothVerticalRide && _stable)
+                Routed.Add(_cabin, this);
             _cabin.NetworkAssignedGroup = _group;
+            if (_alwaysOpenCabinDoor)
+            {
+                _clientDoorGroup = replace ? _group : door.GetComponent<ElevatorDoor>().Group;
+                AlwaysOpenNative[_cabin] = this;
+                _openIdentity = _cabin.netIdentity;
+                OpenOnSpawn.Add(_openIdentity, this);
+            }
             // Cargo and 914 include a map-specific return to Level 0 after a few seconds.
-            if (chamber.TryGetComponent<ElevatorAutoReturn>(out var autoReturn))
+            if (!NativeGateB && chamber.TryGetComponent<ElevatorAutoReturn>(out var autoReturn))
                 autoReturn.enabled = false;
-            if (!replace && cab.assetId == 2731931609u)
-                _leaves = new CabinLeaves(chamber.transform);
             if (!replace)
             {
-                if(_settings.Initial>=0)
+                if(_settings.Initial>=0 || _alwaysOpenCabinDoor)
                 {
                     ChamberField("_randomInitialDestination").SetValue(_cabin,false);
                     // No previous landing: native StartSequence docks directly instead of running an empty trip.
                     ChamberField("<PreviousLevel>k__BackingField").SetValue(_cabin,-1);
-                    _cabin.Network_syncDestinationLevel=(byte)_settings.Initial;
+                    _cabin.Network_syncDestinationLevel=(byte)(_settings.Initial >= 0 ? _settings.Initial : UnityEngine.Random.Range(0,2));
+                    if (_alwaysOpenCabinDoor)
+                    {
+                        var stop = _doors[_cabin.Network_syncDestinationLevel];
+                        chamber.transform.SetPositionAndRotation(stop.TargetPosition, stop.transform.rotation);
+                    }
                 }
                 Activate(_cabin);
             }
             if (_stable) SpawnRideFrame(_cabin);
-            _leaves?.SpawnSliders();
             if (_use914)
             {
                 _innerOffset = new Vector3(0f, 0f, -.07f) - offset;
@@ -485,16 +633,16 @@ internal sealed partial class NativeLiftRuntime : IDisposable
                 _inner = Object.Instantiate(source, chamber.transform.TransformPoint(_innerOffset), rotation);
                 foreach (var collider in _inner.GetComponentsInChildren<Collider>(true))
                     _innerDoorColliders[collider] = collider.enabled;
-                _inner.NetworkTargetState = DockedOpen(chamber.transform.position);
+                _inner.NetworkTargetState = true;
                 NetworkServer.Spawn(_inner.gameObject);
                 if (_inner.netId != 0 && NetworkServer.spawned.TryGetValue(_inner.netId, out var net) && net == _inner.netIdentity)
                     Logger.Info($"[NativeLift] group={_group} 914 Door net={_inner.netId}");
                 else throw new InvalidOperationException("914 内门未完成网络注册。");
             }
             Control=new API.Elevators.Elevator(this,_cabin,_doors,_settings);
+            if (NativeGateB) OpenGateBBridge();
             NativeLiftPanelRouter.Register(_cabin, this);
             // Keep the three native ElevatorPanels unobstructed. Even the demo waits for user input.
-            _smoothing = smoothing;
             float threshold = .01f * (1f - smoothing / 255f);
             _thresholdSq = threshold * threshold;
             _last = _previous = _cabin.transform.position;
@@ -504,114 +652,6 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             _upper = _doors[1].TargetState;
         }
         finally { Object.Destroy(stage); }
-    }
-
-    // Gate A's original leaves both start at local X=0 and slide along their common
-    // parent axis. Keep the Animator component: the native sequence calls SetBool on it.
-    private sealed class CabinLeaves
-    {
-        private readonly Transform _left, _right;
-        private readonly Vector3 _leftOpen, _rightOpen;
-        private readonly (Collider collider, bool enabled)[] _colliders;
-        private readonly Animator _animator;
-        private const float Travel = .98f;
-        private const float Duration = 1.5f;
-        private float _progress;
-        private PrimitiveObjectToy? _a, _b;
-        internal bool Closed => _a && _b && _progress == 0f;
-        internal bool Sliding => _progress > 0f && _progress < 1f;
-        internal bool At(bool open) => _progress == (open ? 1f : 0f);
-        internal float Offset => Mathf.SmoothStep(0f, Travel, _progress);
-
-        internal CabinLeaves(Transform cabin)
-        {
-            var frame = cabin.Find("Internal_EvelDoorDouble");
-            if (!frame || !frame.TryGetComponent(out _animator) ||
-                !(_left = frame.Find("Door_Left")) || !(_right = frame.Find("Door_Right")))
-                throw new InvalidOperationException("Gate A 缺少原生内门或动画控制器。");
-            _leftOpen = _left.localPosition + Vector3.right * Travel;
-            _rightOpen = _right.localPosition - Vector3.right * Travel;
-            _colliders = _left.GetComponentsInChildren<Collider>(true)
-                .Concat(_right.GetComponentsInChildren<Collider>(true))
-                .Distinct().Select(c => (c, c.enabled)).ToArray();
-            // Stop the first reverse clip before activation and before Mirror takes its
-            // initial snapshot. Retain the Animator for native SetInnerDoor calls.
-            ParkNativeDoors();
-        }
-
-        internal string ServerState => $"serverNativeX={_left.localPosition.x:F3}/{_right.localPosition.x:F3} animator={_animator.enabled} sliderX={Offset:F3}";
-
-        private bool _collisionsEnabled = true;
-        internal void SetTravelCollisions(bool enabled)
-        {
-            // ParkNativeDoors disables the animator, so only we drive these leaves.
-            if (_collisionsEnabled == enabled) return;
-            _collisionsEnabled = enabled;
-            foreach (var (collider, wasEnabled) in _colliders)
-                if (collider && wasEnabled) collider.enabled = enabled;
-        }
-
-        private void ParkNativeDoors()
-        {
-            _animator.enabled = false;
-            _left.localPosition = _leftOpen;
-            _right.localPosition = _rightOpen;
-        }
-
-        internal void SpawnSliders()
-        {
-            if (_animator.enabled || _left.localPosition != _leftOpen || _right.localPosition != _rightOpen)
-                ParkNativeDoors();
-            CreatePanel(ref _a, 1);
-            CreatePanel(ref _b, -1);
-        }
-
-        private void CreatePanel(ref PrimitiveObjectToy? slot, int side)
-        {
-            var toy = slot = Object.Instantiate(PrefabManager.PrimitiveObject);
-            toy.name = $"LiftSlider_{_left.parent.parent.GetComponent<NetworkIdentity>().netId}_{side}";
-            toy.NetworkPrimitiveType = PrimitiveToyType.Cube;
-            toy.NetworkPrimitiveFlags = PrimitiveFlags.Visible | PrimitiveFlags.Collidable;
-            toy.NetworkMaterialColor = new Color(.23f,.26f,.29f,1f);
-            toy.NetworkIsStatic = false;
-            toy.NetworkMovementSmoothing = byte.MaxValue;
-            toy.syncInterval = .033f;
-            toy.transform.localScale = new Vector3(.98f,2.72f,.10f);
-            Place(toy,side);
-            NetworkServer.Spawn(toy.gameObject);
-            if (toy.netId == 0 || !NetworkServer.spawned.ContainsKey(toy.netId))
-                throw new InvalidOperationException("独立内门未完成网络注册。");
-        }
-
-        // Keep toy network roots separate. Derive world poses from the cabin frame,
-        // 14 cm inboard of the parked leaves so the two sets never overlap.
-        private void Place(PrimitiveObjectToy toy, int side)
-        {
-            var frame = _left.parent;
-            var pos = frame.TransformPoint(new Vector3(side * (.49f + Offset), 1.39f, -.04f));
-            toy.transform.SetPositionAndRotation(pos,frame.rotation);
-            toy.NetworkPosition = pos;
-        }
-
-        internal void Release()
-        {
-            try { Remove(_a); }
-            finally { Remove(_b); }
-        }
-        internal IEnumerable<uint> NetworkIds()
-        {
-            if (_a) yield return _a!.netId;
-            if (_b) yield return _b!.netId;
-        }
-
-        internal void Tick(bool open, bool moved)
-        {
-            float next = Mathf.MoveTowards(_progress, open ? 1f : 0f, Time.deltaTime / Duration);
-            if (!moved && next == _progress) return;
-            _progress = next;
-            if (_a) Place(_a!,1);
-            if (_b) Place(_b!,-1);
-        }
     }
 
     private static SpawnMessage Pose(NetworkIdentity id)
@@ -635,8 +675,6 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         conn.Send(cabin, Channels.Reliable);
         _packets++;
         if (inner == null || !inner.observers.ContainsKey(conn.connectionId)) return;
-        door.position = cabin.position + cabin.rotation * _innerOffset;
-        door.rotation = cabin.rotation;
         conn.Send(door, Channels.Reliable);
         _packets++;
     }
@@ -649,36 +687,80 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             null, new[] { typeof(bool), typeof(NetworkWriter), typeof(NetworkWriter) }, null)!
         .CreateDelegate(typeof(WriteDelta));
 
-    private void SendStablePoses(ElevatorChamber cab, bool travelling, SpawnMessage pose,
-        NetworkIdentity? inner, SpawnMessage door)
-    {
-        var toy = _rideFrame!;
-        var frame = toy.netIdentity;
-        // The final rotation may have stopped changing well before arrival.
-        // Always include both fields for clients that skipped the intermediate poses.
-        toy.SetSyncVarDirtyBit(3UL);
-        using var owner = NetworkWriterPool.Get();
-        using var observers = NetworkWriterPool.Get();
-        SerializeDelta(frame, false, owner, observers);
-        var update = new EntityStateMessage { netId = frame.netId, payload = observers.ToArraySegment() };
-        if (update.payload.Count == 0) throw new InvalidOperationException("电梯移动参考系未生成同步数据。");
+    private readonly List<(NetworkConnectionToClient Connection, bool Frame)> _receivers = new();
 
-        foreach (var conn in cab.netIdentity.observers.Values)
+    private void Broadcast(ElevatorChamber cab, Vector3 pos, bool travelling, bool critical, bool refreshOnly)
+    {
+        var toy = _rideFrame;
+        var frame = toy ? toy!.netIdentity : null;
+        var id = cab.netIdentity;
+        double now = Time.unscaledTimeAsDouble;
+        int nearHz = ProjectMER.Singleton.Config?.NativeLiftObserverHz ?? 0;
+        int pressure = LiftScheduler.ModelPressure(id.assetId);
+        bool needFrame = false;
+        try
         {
-            if (!conn.isReady || !conn.identity) continue;
-            bool hasFrame = frame.observers.ContainsKey(conn.connectionId);
-            // A closed cabin is stationary in this client's local coordinates.
-            // Remote FPC data stays relative to the same waypoint ID. The server
-            // and spectators continue to use the real continuous trajectory.
-            if (travelling && hasFrame && Player.Get(conn.identity) is { } player &&
-                _routeRiderOffsets.TryGetValue(player, out var rider) &&
-                ReferenceEquals(player.RoleBase, rider.Role) && player.IsAlive &&
-                !rider.Role.FpcModule.Noclip.RecentlyActive &&
-                rider.Role.FpcModule.RelativePosition.WaypointId == _frameId)
-                continue;
-            SendPose(conn, pose, inner, door);
-            if (hasFrame) conn.Send(update, Channels.Reliable);
+            foreach (var conn in id.observers.Values)
+            {
+                if (!conn.isReady || !conn.identity) continue;
+                bool hasFrame = frame && frame!.observers.ContainsKey(conn.connectionId);
+                bool refresh = _refresh.Count != 0 && _refresh.Remove(conn.connectionId);
+                if (refreshOnly && !refresh) continue;
+                var eye = LiftScheduler.Observer(conn);
+                var player = eye.Player;
+                // Routed cabins (including Gate A) hold the rider's local view
+                // until docking, independently of the inner door animator.
+                // Nuke and ServerRoom have no routed path and stream continuously.
+                bool rider = false;
+                if (player != null && _routeRiderOffsets.TryGetValue(player, out var state))
+                {
+                    rider = true;
+                    if (_route != null && travelling && hasFrame && ReferenceEquals(player.RoleBase, state.Role) &&
+                        player.IsAlive && !state.Role.FpcModule.Noclip.RecentlyActive &&
+                        state.Role.FpcModule.RelativePosition.WaypointId == _frameId) continue;
+                }
+                if (!_schedule.Due(conn.connectionId, eye.Identity, (eye.Position-pos).sqrMagnitude,
+                        now, critical || rider || refresh, nearHz, pressure, eye.View)) continue;
+                _receivers.Add((conn, hasFrame));
+                needFrame |= hasFrame;
+            }
+
+            // Suppress Mirror's independent dirty broadcast on skipped ticks;
+            // the next scheduled update always writes both position and rotation.
+            if (!needFrame && toy) toy!.ClearAllDirtyBits();
+            if (_receivers.Count == 0) return;
+            var pose = Pose(id);
+            var inner = _inner ? _inner!.netIdentity : null;
+            var door = inner ? Pose(inner!) : default;
+            if (inner)
+            {
+                door.position = pose.position + pose.rotation * _innerOffset;
+                door.rotation = pose.rotation;
+            }
+            using var observers = needFrame ? NetworkWriterPool.Get() : null;
+            EntityStateMessage update = default;
+            if (needFrame)
+            {
+                toy!.SetSyncVarDirtyBit(3UL);
+                using var owner = NetworkWriterPool.Get();
+                SerializeDelta(frame!, false, owner, observers!);
+                update = new EntityStateMessage { netId = frame!.netId, payload = observers!.ToArraySegment() };
+                if (update.payload.Count == 0) throw new InvalidOperationException("电梯移动参考系未生成同步数据。");
+            }
+            int before = _packets, frames = 0;
+            foreach (var (conn, hasFrame) in _receivers)
+            {
+                SendPose(conn, pose, inner, door);
+                if (!hasFrame) continue;
+                conn.Send(update, Channels.Reliable);
+                frames++;
+            }
+            if (_poseSize == 0) _poseSize = Size(pose);
+            if (frames > 0 && _deltaHeader == 0) _deltaHeader = Size(update) - update.payload.Count;
+            LiftScheduler.Sent((_packets - before) * _poseSize + frames * (_deltaHeader + update.payload.Count));
+            _samples++;
         }
+        finally { _receivers.Clear(); }
     }
 
     private Vector3 _last, _previous;
@@ -686,8 +768,73 @@ internal sealed partial class NativeLiftRuntime : IDisposable
     private float _thresholdSq;
     private int _packets, _samples;
     private bool _settling, _ready, _lower, _upper;
-    private byte _smoothing;
-    private bool _highRate;
+    private byte _rideSmoothing;
+    private bool _running;
+    private float _logAfter;
+    internal bool Sleeping { get; private set; }
+
+    internal void Wake()
+    {
+        if (!_running || _disposed || !Sleeping) return;
+        OnTimer();
+        LiftScheduler.Wake(this);
+    }
+
+    internal void Resume()
+    {
+        if (_running || _disposed) return;
+        _running = true;
+        NativeLiftMetrics.Attach(this);
+        _cabin!.OnSequenceChanged += Wake;
+        foreach (var door in _doors)
+        {
+            door.OnStateChanged += Wake;
+            door.OnLockChanged += Wake;
+        }
+        if (_inner) _inner!.OnStateChanged += Wake;
+        OnTimer();
+        LiftScheduler.Wake(this);
+    }
+
+    internal void Pause()
+    {
+        if (!_running) return;
+        _running = false;
+        if (_cabin) _cabin!.OnSequenceChanged -= Wake;
+        foreach (var door in _doors)
+        {
+            if (!door) continue;
+            door.OnStateChanged -= Wake;
+            door.OnLockChanged -= Wake;
+        }
+        if (_inner) _inner!.OnStateChanged -= Wake;
+        _refresh.Clear();
+        Profile?.Awake();
+        LiftScheduler.Remove(this);
+        ClearRouteRiders();
+        _schedule.Reset();
+    }
+
+    internal void ReportFailure(Exception error)
+    {
+        if (Time.unscaledTime < _logAfter) return;
+        _logAfter = Time.unscaledTime + 5;
+        Logger.Warn($"[NativeLift] {_group}: {error}");
+    }
+
+    internal void Forget(Player player)
+    {
+        if (player.ConnectionToClient is { } conn)
+        {
+            _schedule.Forget(conn.connectionId);
+            _refresh.Remove(conn.connectionId);
+            _gateClearance?.Forget(conn.connectionId);
+        }
+        _routeRiderOffsets.Remove(player);
+        for (int i = _riders.Count - 1; i >= 0; --i)
+            if (ReferenceEquals(_riders[i].Rider, player)) _riders.RemoveAt(i);
+        Control.Forget(player);
+    }
 
     // Normalized heights sampled from a paired native car at eighths of a ride.
     // Mirror the second half so direction changes never alter docking alignment.
@@ -698,44 +845,45 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         new Keyframe(.375f, .2439f, 1.69f, 1.69f),
         new Keyframe(.5f, .5f, 2.45f, 2.45f));
 
-    internal void EndMotion()
-    {
-        if (!_highRate) return;
-        _highRate = false;
-        NativeLiftCadence.Release();
-    }
-
     // Sample after native Update. Do not smooth a second time or forward the
     // previous frame's pose while the game is already moving the passengers.
     internal void SyncAfterMovement()
     {
-        // LateUpdate runs after all cabins' Update calls, even on the last ride.
-        ReleaseCandidates();
         var cab = _cabin;
         if (_disposed || !cab || !_doors[0] || !_doors[1] || !NetworkServer.active)
         {
-            EndMotion();
+            Pause();
             ClearRouteRiders();
             return;
         }
         var id = cab!.netIdentity;
-        if (!id || id.netId == 0) { EndMotion(); return; }
+        if (!id || id.netId == 0) return;
+        HudTicks++;
         Control.Tick();
+        if (_disposed) return;
         Vector3 pos = cab.transform.position;
         var rotation = cab.transform.rotation;
+        CheckHealth(cab, pos, rotation);
+        _gateClearance?.Update(cab);
+        if (_refresh.Count != 0 && Time.unscaledTime > _refreshUntil) _refresh.Clear();
         bool idleOpen = _lower || _upper;
         if (cab.CurSequence == ElevatorChamber.ElevatorSequence.Ready && _ready &&
             _lower == _doors[0].TargetState && _upper == _doors[1].TargetState &&
-            !_settling && !_highRate &&
+            !_settling && !_inTransit && !_forcePose && _refresh.Count == 0 &&
             _routeRiderOffsets.Count == 0 && _riders.Count == 0 &&
             pos.Equals(_previous) && rotation.Equals(_previousRotation) &&
-            (_leaves == null || _leaves.At(idleOpen)) &&
-            (!_inner || _inner!.TargetState == idleOpen &&
-                (idleOpen ? _inner.GetExactState() >= .999f : _inner.GetExactState() <= .001f)))
+            (!_inner || _inner!.TargetState && InnerFraction >= .999f))
         {
+            if (Control.CanSleep && Control.WakeAt > Time.time && !Sleeping && _running)
+            {
+                Sleeping = true;
+                Profile?.Sleep();
+                LiftScheduler.Sleep(this, Control.WakeAt, (int)_group);
+            }
             NativeLiftMetrics.Idle();
             return;
         }
+        Wake();
         // Arrival can open the doors before the last waypoint notification.
         // Release first so disembarking cannot trigger recovery.
         bool travelling = cab.CurSequence is ElevatorChamber.ElevatorSequence.MovingAway or ElevatorChamber.ElevatorSequence.Arriving;
@@ -745,52 +893,37 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         _previousRotation = rotation;
         bool moved = turning || !pos.Equals(_previous);
         _previous = pos;
-        // Hold through the last, stationary pose so it can flush before reverting.
-        if (_highRate && ((!moved && !_settling) || !NativeLiftCadence.Available))
-            EndMotion();
-        if (moved && !_settling && !_highRate && _smoothing == byte.MaxValue)
-            _highRate = NativeLiftCadence.Acquire();
-        if (_leaves != null || _inner)
+        if (_inner)
         {
-            _leaves?.SetTravelCollisions(!travelling);
-            // The native 914 door can also change its colliders during animation.
-            foreach (var (collider, wasEnabled) in _innerDoorColliders)
+            // Animation can overwrite collider state. Check during the transition,
+            // then only audit a settled inner door at low frequency.
+            if (_inner && (_inTransit != travelling || Time.unscaledTime >= _checkColliders ||
+                (!travelling && (_inner!.TargetState ? InnerFraction < .999f : InnerFraction > .001f))))
             {
-                bool enabled = !travelling && wasEnabled;
-                if (collider && collider.enabled != enabled) collider.enabled = enabled;
+                _inTransit = travelling;
+                _checkColliders = Time.unscaledTime + .25f;
+                foreach (var (collider, wasEnabled) in _innerDoorColliders)
+                {
+                    bool enabled = !travelling && wasEnabled;
+                    if (collider && collider.enabled != enabled) collider.enabled = enabled;
+                }
             }
-            bool open = DockedOpen(pos);
-            _leaves?.Tick(open, moved);
+            bool innerOpen = _alwaysOpenCabinDoor || DockedOpen(pos);
             if (_inner)
             {
                 if (moved && _route == null) _inner!.transform.SetPositionAndRotation(pos + rotation * _innerOffset, rotation);
-                if (_inner!.TargetState != open) _inner.NetworkTargetState = open;
+                if (_inner!.TargetState != innerOpen) _inner.NetworkTargetState = innerOpen;
             }
         }
         bool sendBody = _stable ? moved || _settling :
             turning || (moved ? (pos-_last).sqrMagnitude > _thresholdSq : _settling);
-        if (id.observers.Count > 0 && sendBody)
+        if (sendBody || _forcePose || _refresh.Count != 0)
         {
-            var pose = Pose(id);
-            var inner = _inner ? _inner!.netIdentity : null;
-            var door = inner ? Pose(inner!) : default;
-            if (_stable)
-                SendStablePoses(cab, travelling, pose, inner, door);
-            else
-            {
-                double now = Time.unscaledTimeAsDouble;
-                int nearHz = ProjectMER.Singleton.Config?.NativeLiftObserverHz ?? 0;
-                foreach (var conn in id.observers.Values)
-                {
-                    if (!conn.isReady || !conn.identity) continue;
-                    bool passenger = Player.Get(conn.identity) is { } rider && _routeRiderOffsets.ContainsKey(rider);
-                    if (!_schedule.Due(conn.connectionId, conn.identity.netId,
-                            (conn.identity.transform.position - pos).sqrMagnitude, now, !moved, passenger ? 0 : nearHz)) continue;
-                    SendPose(conn, pose, inner, door);
-                }
-            }
-            _samples++;
+            if (id.observers.Count > 0)
+                Broadcast(cab, pos, travelling, _forcePose || !moved || !_settling || !travelling, !sendBody && !_forcePose);
+            else if (_rideFrame) _rideFrame!.ClearAllDirtyBits();
         }
+        _forcePose = false;
         if (!moved && _settling) _schedule.Reset();
         if (sendBody) _last = pos;
         _settling = moved;
@@ -800,9 +933,8 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             _lower = _doors[0].TargetState;
             _upper = _doors[1].TargetState;
             _ready = cab.IsReadyForUserInput;
-            var locks = cab.ActiveLocksAnyDoors;
-            string inner = _inner ? $"914/{_inner!.TargetState}" : _leaves?.ServerState ?? "native";
-            Logger.Info($"[Lift7779] group={_group} net={id.netId} Y={pos.y:F2} lower={_lower} upper={_upper} ready={_ready} locks={locks} inner={inner} smoothing={_smoothing} frames={_samples} poses={_packets} panels={Inventory().Bound}");
+            if (NativeLiftMetrics.Collecting)
+                Logger.Info($"[NativeLift] group={_group} level={cab.DestinationLevel} ready={_ready} frames={_samples} poses={_packets}");
             _packets = 0;
             _samples = 0;
         }
@@ -818,11 +950,15 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             throw new InvalidOperationException("原版电梯网络对象未创建 " + part.name);
     }
 
-    private void FitGateHeadroom(ElevatorDoor lower, float rise)
+    private GateClearance? _gateClearance;
+
+    private void FitGateHeadroom(ElevatorDoor lower, Vector3 upper)
     {
         if (lower.gameObject.activeInHierarchy || lower.Group != _group)
             throw new InvalidOperationException("Expected a staged Gate A lower door");
 
+        float rise = upper.y - lower.transform.position.y;
+        float top = 0f;
         foreach(var box in lower.GetComponentsInChildren<BoxCollider>(true))
         {
             var t=box.transform;
@@ -840,16 +976,15 @@ internal sealed partial class NativeLiftRuntime : IDisposable
             float y=t.TransformPoint(center).y-lower.transform.position.y;
             float h=.5f*size[axis]*Mathf.Abs(world.y);
             if(y+h<=rise-.05f)continue;
+            top = Mathf.Max(top, y + h);
             float reduction=y+h-(rise-.05f);
             if(reduction>=2*h)throw new InvalidOperationException("Unexpected lintel shape");
             size[axis]-=reduction/Mathf.Abs(world.y);
             center[axis]-=.5f*reduction/world.y;
             box.center=center;
             box.size=size;
-
-
         }
-
+        if (top > 0f) _gateClearance = new GateClearance(lower, upper, (rise - .05f) / top);
     }
 
     // The TargetPosition getter depends on Awake. The serialized docking offset is
@@ -861,13 +996,14 @@ internal sealed partial class NativeLiftRuntime : IDisposable
     }
 
     private static readonly FieldInfo? GroupField = typeof(ElevatorDoor).GetField("_group", BindingFlags.NonPublic | BindingFlags.Instance);
+    private static readonly FieldInfo LandingWarmup = HarmonyLib.AccessTools.Field(typeof(DoorVariant), "_existenceCooldown");
     private static readonly FieldInfo? Target = Point("_targetPosition");
     private static readonly FieldInfo? Top = Point("_topPosition");
     private static readonly FieldInfo? Bottom = Point("_bottomPosition");
 
-    private void FitTravel(ElevatorDoor door, Vector3 span)
+    private void FitTravel(ElevatorDoor door, Vector3 span, bool allowActive = false)
     {
-        if (door.gameObject.activeInHierarchy || door.Group != _group || door.transform.lossyScale != Vector3.one)
+        if ((!allowActive && door.gameObject.activeInHierarchy) || door.Group != _group || door.transform.lossyScale != Vector3.one)
             throw new InvalidOperationException("Unexpected staged landing transform");
         var target = (Vector3)Target!.GetValue(door);
         Top!.SetValue(door, target + span * .5f);
@@ -906,13 +1042,22 @@ internal sealed partial class NativeLiftRuntime : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        NativeLiftMetrics.Detach(this);
         Control?.Release();
         ClearRouteRiders();
         ReleaseCandidates();
-        EndMotion();
-        if (_cabin is not null) { Routed.Remove(_cabin); NativeLiftPanelRouter.Unregister(_cabin); }
+        Pause();
+        _gateClearance?.Dispose();
+        if (_cabin is not null)
+        {
+            Routed.Remove(_cabin);
+            AlwaysOpenNative.Remove(_cabin);
+            if (_openIdentity is not null) OpenOnSpawn.Remove(_openIdentity);
+            NativeLiftPanelRouter.Unregister(_cabin);
+        }
         if(_settings.Mode=="ReplaceNative")
         {
+            if (_bridge) _bridge!.localRotation = _bridgePose;
             try { Remove(_rideFrame); Remove(_inner); }
             finally
             {
@@ -923,7 +1068,7 @@ internal sealed partial class NativeLiftRuntime : IDisposable
         }
         try
         {
-            try { Remove(_rideFrame); _leaves?.Release(); Remove(_inner); }
+            try { Remove(_rideFrame); Remove(_inner); }
             finally { Remove(_cabin); }
         }
         finally

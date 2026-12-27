@@ -24,7 +24,6 @@ internal sealed class IndependentElevatorLayout
 	private readonly string _id;
 	private readonly Part _cabin;
 	private readonly Part[] _landings;
-	private readonly int[] _cabinDoors;
 	private readonly List<(int Id, int Level, float Travel)> _panels = [];
 	private readonly int _initialFloor;
 	private SchematicObject? _owner;
@@ -47,8 +46,7 @@ internal sealed class IndependentElevatorLayout
 					Destroy();
 					return;
 				}
-				Controller.BindPassengers(cabin, _landings.Select(part => objects[part.Block.ObjectId]).ToArray(),
-					_cabinDoors.Where(objects.ContainsKey).Select(id => objects[id]).ToArray());
+				Controller.BindPassengers(cabin);
 				foreach (var panel in _panels)
 					if (objects.TryGetValue(panel.Id, out var panelTransform) && panelTransform)
 						Controller.BindDoorPanel(panelTransform, panel.Level, panel.Travel);
@@ -59,11 +57,10 @@ internal sealed class IndependentElevatorLayout
 		}
 	}
 
-	private IndependentElevatorLayout(string id, Part cabin, Part[] landings, int initialFloor, float speed, int[] cabinDoors)
+	private IndependentElevatorLayout(string id, Part cabin, Part[] landings, int initialFloor, float speed)
 	{
 		_id = id;
 		_cabin = cabin;
-		_cabinDoors = cabinDoors;
 		_landings = landings;
 		_initialFloor = initialFloor;
 		_speed = speed;
@@ -201,8 +198,7 @@ internal sealed class IndependentElevatorLayout
 			return false;
 		}
 
-		layout = new IndependentElevatorLayout(id, cabin, landings, initialFloor, speed,
-			parts.Where(part => part.Role == ElevatorBindingRole.CabinDoor).Select(part => part.Block.ObjectId).ToArray());
+		layout = new IndependentElevatorLayout(id, cabin, landings, initialFloor, speed);
 		error = string.Empty;
 		return true;
 	}

@@ -9,6 +9,8 @@ internal sealed class NativeLiftInstance : MonoBehaviour
 {
     private static readonly HashSet<NativeLiftInstance> Active = new();
     private NativeLiftRuntime? _runtime;
+    internal NativeLiftRuntime? Runtime => _runtime;
+    internal static bool HasLifts => Active.Count != 0;
     internal static IEnumerable<NativeLiftRuntime> Runtimes
     {
         get { foreach (var lift in Active) if (lift && lift._runtime != null) yield return lift._runtime; }
@@ -73,15 +75,25 @@ internal sealed class NativeLiftInstance : MonoBehaviour
                 throw new InvalidDataException("整梯只允许绕 Y 轴旋转。");
             byte smoothing = p.ContainsKey("MovementSmoothing")
                 ? byte.Parse(Read("MovementSmoothing"), CultureInfo.InvariantCulture) : byte.MaxValue;
-            bool stable = door == "Elevator Door" && cabin != "Scp914ElevatorChamber";
-            if (p.ContainsKey("StableCabinView")) stable |= bool.Parse(Read("StableCabinView"));
-            float sway = stable && p.ContainsKey("CabinSwayMm") ? Number("CabinSwayMm") : 12f;
+            // Old exports may omit the flag or store false. All supported passenger kits use the ride frame.
+            if (p.ContainsKey("StableCabinView")) _ = bool.Parse(Read("StableCabinView"));
+            const bool stable = true;
+            float sway = stable && p.ContainsKey("CabinSwayMm") ? Number("CabinSwayMm") :
+                cabin == "DiagonalCargoElevator_GateB" ? 0f : 12f;
             if (sway < 0 || sway > 20) throw new InvalidDataException("CabinSwayMm 范围为 0 至 20 毫米。");
             float ReadStop(string key, float fallback = 0f) => p.ContainsKey(key) ? Number(key) : fallback;
             var lower = new Vector3(ReadStop("LowerX"), 0f, ReadStop("LowerZ"));
             var upper = new Vector3(ReadStop("UpperX"), height, ReadStop("UpperZ", run));
-            Quaternion Facing(string key) => root.transform.rotation * Quaternion.Euler(0, ReadStop(key) % 360f, 0);
-            bool manual = p.ContainsKey("ManualRoute") && bool.Parse(Read("ManualRoute"));
+            Quaternion lowerFacing = root.transform.rotation * Quaternion.Euler(0, ReadStop("LowerYaw") % 360f, 0);
+            Quaternion upperFacing = root.transform.rotation * Quaternion.Euler(0, ReadStop("UpperYaw") % 360f, 0);
+            bool exposedVertical = cabin is "ElevatorChamberNuke" or "ElevatorChamberCargo";
+            if (exposedVertical)
+            {
+                upper.x = lower.x;
+                upper.z = lower.z;
+                upperFacing = lowerFacing;
+            }
+            bool manual = !exposedVertical && p.ContainsKey("ManualRoute") && bool.Parse(Read("ManualRoute"));
             float speed = ReadStop("SpeedMultiplier",1f);
             if (speed is < .25f or > 2f) throw new InvalidDataException("电梯速度倍率应为 0.25 到 2。");
             Vector3[] points = Array.Empty<Vector3>();
@@ -112,9 +124,10 @@ internal sealed class NativeLiftInstance : MonoBehaviour
             if (inner != "" && (inner != "914 Door" || !supports914Door))
                 throw new InvalidDataException("914 内门仅支持普通电梯；SCP-914 电梯不支持此选项。");
             lift._runtime = NativeLiftRuntime.Create(cabin, door,
-                root.transform.TransformPoint(lower), root.transform.TransformPoint(upper),
-                Facing("LowerYaw"), Facing("UpperYaw"), smoothing, stable, sway, root.transform.TransformVector(bend),points,speed, inner != "",manual,settings);
+                root.transform.TransformPoint(lower), exposedVertical ? root.transform.TransformPoint(lower) + Vector3.up * height : root.transform.TransformPoint(upper),
+                lowerFacing, upperFacing, smoothing, stable, exposedVertical ? 0f : sway, root.transform.TransformVector(bend),points,speed, inner != "",manual,settings);
             Active.Add(lift);
+            if (lift.isActiveAndEnabled) lift._runtime.Resume();
             var stats = lift.Inventory;
             Logger.Info($"[NativeLift] {block.Name} 服务端注册 {stats.Models} 个模型、{stats.Panels} 个原生面板，高差 {height} 米。未验证客户端可见性。");
             return root.transform;
@@ -127,8 +140,8 @@ internal sealed class NativeLiftInstance : MonoBehaviour
         }
     }
 
-    private void LateUpdate() => _runtime?.SyncAfterMovement();
-    private void OnDisable() => _runtime?.EndMotion();
+    private void OnEnable() => _runtime?.Resume();
+    private void OnDisable() => _runtime?.Pause();
     private void OnDestroy() => Release();
     private void Release()
     {

@@ -12,9 +12,9 @@ using UnityEngine.UIElements;
 namespace ProjectMER.HSM;
 
 // One private canvas per holder. All animation runs on the same clock as the HUD poll.
-internal sealed class ToolGunPanel : IDisposable
+internal sealed partial class ToolGunPanel : IDisposable
 {
-    private const int Width = 380;
+    private const int Width = 412;
     private const float IntroDuration = .62f, SwitchDuration = .32f;
     private static readonly Color Surface = new Color32(10, 19, 28, 235);
     private static readonly Color Ink = new Color32(236, 245, 250, 255);
@@ -43,12 +43,12 @@ internal sealed class ToolGunPanel : IDisposable
         _canvas = canvas;
         canvas.Size.Width = Length.Percent(100);
         canvas.Size.Height = Length.Percent(100);
-        int pitch = Mathf.Clamp(lineHeight, 20, 28);
-        _height = 148 + 3 * pitch;
+        int pitch = Mathf.Clamp(lineHeight, 19, 22);
+        _height = 178 + 23 * pitch;
         _root = canvas.AddElement();
         _root.Position.Position = Position.Absolute;
-        _root.Position.Bottom = Length.Percent(6);
-        _root.Position.Right = Length.Percent(3);
+        _root.Position.Bottom = Length.Percent(3);
+        _root.Position.Right = Length.Percent(2);
         _root.Size.Width = Width;
         _root.Size.Height = _height;
 
@@ -60,18 +60,19 @@ internal sealed class ToolGunPanel : IDisposable
         _right = Rect(Width - 1, _height, 1, 0);
         _stripe = Rect(0, 0, 0, 3);
         _rule = Rect(16, 66, Width - 32, 1);
-        _brand = Text(16, 8, 195, 21, 13, FontType.RobotoMonoBold);
-        _mode = Text(213, 7, 151, 23, 15, right: true);
-        _target = Text(16, 29, 260, 32, 22);
-        _badge = Text(281, 32, 83, 26, 13, FontType.RobotoMonoBold, true);
-        _selection = Text(16, 72, 348, 23, 15);
+        _brand = Text(16, 8, 224, 21, 13);
+        _mode = Text(245, 7, 151, 23, 15, right: true);
+        _target = Text(16, 29, 292, 32, 22);
+        _badge = Text(313, 32, 83, 26, 13, FontType.RobotoMonoBold, true);
+        _selection = Text(16, 72, Width - 32, 23, 15);
         for (int i = 0; i < 3; i++)
         {
             int y = 99 + i * pitch;
             _keys[i] = Text(16, y, 83, pitch, 14);
-            _values[i] = Text(100, y, 264, pitch, 14, FontType.RobotoMonoBold, true);
+            _values[i] = Text(100, y, Width - 116, pitch, 14, FontType.RobotoMonoBold, true);
         }
-        _controls = Text(16, _height - 35, 348, 32, 14);
+        BuildTelemetry(99 + 3 * pitch, pitch);
+        _controls = Text(16, _height - 35, Width - 32, 32, 14);
     }
 
     internal void Spawn(Player player)
@@ -93,15 +94,17 @@ internal sealed class ToolGunPanel : IDisposable
             ToolGunHandler.TryGetSelectedMapObject(player, out var current);
             if (!current) current = null!;
             if (!ReferenceEquals(current, _highlight)) Mark(current);
+            UpdateTelemetry(player, current, now);
         }
         if (_animating) Animate(now);
+        AdvanceScan();
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        try { Mark(null); }
+        try { StopDetail(); Mark(null); }
         finally { _canvas.Destroy(); }
     }
 
@@ -118,8 +121,6 @@ internal sealed class ToolGunPanel : IDisposable
             foreach (var edge in SL15.Shared.PrimitiveEdges.Build((int)primitive.PrimitiveType, .025f))
                 Add(AdminToys.PrimitiveToyType.Cube, edge.Center, edge.Rotation, edge.Scale);
         }
-        if (_markers.Count == 0)
-            Add(AdminToys.PrimitiveToyType.Sphere, Vector3.up * .6f, Quaternion.identity, Vector3.one * .12f);
 
         void Add(AdminToys.PrimitiveToyType type, Vector3 center, Quaternion rotation, Vector3 scale)
         {
@@ -144,7 +145,7 @@ internal sealed class ToolGunPanel : IDisposable
         {
             _openedAt = now;
             _started = true;
-            _brand.Content = "PROJECTMER   /   TOOLGUN";
+            Label(_brand, "HMEREBORN   /   TOOLGUN 2.0");
         }
         if (change)
         {
@@ -153,7 +154,7 @@ internal sealed class ToolGunPanel : IDisposable
                 ToolGunMode.Create => ("创建   CREATE", new Color32(101, 236, 190, 255)),
                 ToolGunMode.Select => ("选择   SELECT", new Color32(255, 204, 108, 255)),
                 ToolGunMode.Delete => ("删除   DELETE", new Color32(255, 119, 110, 255)),
-                _ => ("待机   STANDBY", new Color32(124, 202, 255, 255))
+                _ => ("预制件   MODEL", new Color32(124, 202, 255, 255))
             };
             _changedAt = now;
             _animating = true;
@@ -176,9 +177,9 @@ internal sealed class ToolGunPanel : IDisposable
         Label(_keys[0], selected ? "世界位置" : "玩家位置");
         Label(_values[0], next.Position);
         Label(_keys[1], selected ? "编辑旋转" : "选择对象");
-        Label(_values[1], selected ? next.Rotation : "手电开启时按住瞄准");
-        Label(_keys[2], selected ? "编辑缩放" : "切换模式");
-        Label(_values[2], selected ? next.Scale : "松开瞄准后切换手电");
+        Label(_values[1], selected ? next.Rotation : "开灯瞄准 · 点击选择对象");
+        Label(_keys[2], selected ? "编辑缩放" : "预制件");
+        Label(_values[2], selected ? next.Scale : "关灯瞄准 · 换弹 / 丢弃选模型");
         if (first || (_data.Rotation.Length != 0) != selected)
         {
             _values[1].Text.Font = _values[2].Text.Font = selected ? FontType.RobotoMonoBold : FontType.Default;
@@ -274,9 +275,9 @@ internal sealed class ToolGunPanel : IDisposable
     }
 
     private DisplayText Text(int x, int y, int width, int height, int size,
-        FontType font = FontType.Default, bool right = false)
+        FontType font = FontType.Default, bool right = false, DisplayElement? parent = null)
     {
-        var text = _root.AddText();
+        var text = (parent ?? _root).AddText();
         text.Position.Position = Position.Absolute;
         text.Position.Left = x;
         text.Position.Top = y;

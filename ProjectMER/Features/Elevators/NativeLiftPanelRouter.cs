@@ -7,8 +7,7 @@ using UnityEngine;
 
 namespace ProjectMER.Features.Elevators;
 
-// Cabin toggles; each landing calls its own floor. LabAPI may report the
-// cabin panel for a landing, so verify ownership against the actual hit.
+// LabAPI may report the cabin panel for a landing, so verify ownership against the actual hit.
 internal static class NativeLiftPanelRouter
 {
     private static readonly Dictionary<ElevatorChamber, NativeLiftRuntime> Owners = new();
@@ -31,8 +30,12 @@ internal static class NativeLiftPanelRouter
     {
         if (!e.IsAllowed) return;
         var owner = e.Elevator.Base;
-        if (!owner || !Owners.ContainsKey(owner)) return;
-        if (NativeLiftInstance.LiveTest) Logger.Info($"[Lift7779] input group={owner.AssignedGroup} level={owner.DestinationLevel} ready={owner.IsReadyForUserInput}");
+        if (!owner || !Owners.TryGetValue(owner, out var runtime)) return;
+        if (runtime.NativeGateB)
+        {
+            if (!runtime.Control.PermitNative(e.Panel, e.Player)) e.IsAllowed = false;
+            return;
+        }
         // Consume the native action so a double press cannot queue a return trip.
         e.IsAllowed = false;
         var camera = e.Player.Camera;
@@ -52,8 +55,15 @@ internal static class NativeLiftPanelRouter
             hit = panel;
             nearest = h.distance;
         }
-        if (!hit || !hit!.isActiveAndEnabled || hit.AssignedChamber != owner) return;
-        Owners[owner].Control.Press(hit.GetComponentInParent<ElevatorDoor>(),e.Player);
+        if (!hit || !hit!.isActiveAndEnabled || hit.AssignedChamber != owner)
+        {
+            if (NativeLiftMetrics.Collecting) Logger.Info($"[Lift7779] input group={owner.AssignedGroup} no visible panel");
+            return;
+        }
+        var landing = hit.GetComponentInParent<ElevatorDoor>();
+        bool accepted = runtime.Control.Press(landing, e.Player);
+        if (NativeLiftMetrics.Collecting)
+            Logger.Info($"[Lift7779] input group={owner.AssignedGroup} level={owner.DestinationLevel} source={(landing ? "landing" : "cabin")} panel={hit.ColliderId} accepted={accepted} target={runtime.Control.TargetFloor}");
     }
 
     // Busy landings normally skip LabAPI entirely. Keep the ordinary event
@@ -71,7 +81,7 @@ internal static class NativeLiftPanelRouter
                 hit is not ElevatorPanel panel || panel.AssignedChamber != car || panel.Target != __instance)
                 return false;
             __1 = panel.ColliderId;
-            if (!runtime.Control.AcceptQueue) return true;
+            if (runtime.NativeGateB || !runtime.Control.AcceptQueue) return true;
             PlayerEvents.OnInteractingElevator(new PlayerInteractingElevatorEventArgs(__0,car,panel));
             return false;
         }

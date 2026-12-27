@@ -1,4 +1,4 @@
-# HMEReborn v0.1.0-beta · 来源与依赖
+# HMEReborn v1.0.15 · 来源与依赖
 
 **Author: '椎名真昼' | Derived from Michal78900/Smer4k.**
 
@@ -7,7 +7,7 @@
 - 原项目致谢：Killers0992、Nao (NaoUnderscore)、Cegła、The Jukers 服务器团队及其他测试者。
 - SCP: Secret Laboratory、LabAPI、Unity 和第三方软件归各自权利人所有。
 
-该代码快照未附可核实的上游开源许可证。此文件只标注来源，不授予代码、游戏资产、图标、商标及其他第三方内容的再分发权。公开前请确认上游项目对该衍生内容的授权。Unity 发布包不含提取的游戏客户端模型。
+该代码快照未附可核实的上游开源许可证。此文件只标注来源，不授予代码、游戏资产、图标、商标及其他第三方内容的再分发权。公开前请确认上游项目对该衍生内容的授权。Unity 预制件作为独立附件提供，不含完整编辑器。
 
 ## 服务端运行依赖（不随包附带）
 - Lib.Harmony 2.3.6 (0Harmony.dll) · https://www.nuget.org/packages/Lib.Harmony/2.3.6

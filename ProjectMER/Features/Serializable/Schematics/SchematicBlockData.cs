@@ -53,6 +53,31 @@ public class SchematicBlockData
 
 	public virtual Dictionary<string, object> Properties { get; set; }
 
+	internal Color PrimitiveColor(Color color)
+	{
+		if (!Properties.TryGetValue("EmissionIntensity", out var raw)) return color;
+		float intensity = raw switch
+		{
+			float f => f,
+			double d => (float)d,
+			int i => i,
+			long l => l,
+			_ => float.TryParse(raw?.ToString(), System.Globalization.NumberStyles.Float,
+				System.Globalization.CultureInfo.InvariantCulture, out float value) ? value : 0f
+		};
+		return SerializablePrimitive.Emissive(color, intensity);
+	}
+
+	internal bool IsPipe => BlockType == BlockType.NativePrefab && Properties.TryGetValue("Prefab", out var model) &&
+		model is "Pipes Long Open Connector" or "Pipes Short Open Connector" or "Huge Orange Pipes Open Connector";
+
+	// These connectors share the pipe prefab's static RoomConnector behaviour.
+	// Exclude spawnable, lighted, interactable and custom-configured variants.
+	internal bool CacheConnectorPose => IsPipe ||
+	    (ProjectMER.Singleton.Config!.AutoOptimization && BlockType == BlockType.NativePrefab &&
+	     Properties.TryGetValue("Prefab", out var name) && name is "Simple Boxes Open Connector" &&
+	     string.IsNullOrEmpty(AnimatorName) && Properties.Count == 1);
+
 	public bool ShouldCreateClientSideToy()
 	{
 		if (!ProjectMER.Singleton.Config!.UseClientSideStaticToys || Properties == null ||
@@ -107,7 +132,7 @@ public class SchematicBlockData
 			BlockType.Primitive => new ClientSidePrimitive
 			{
 				Type = (PrimitiveToyType)Convert.ToInt32(Properties["PrimitiveType"]),
-				Color = Properties["Color"].ToString().GetColorFromString(),
+				Color = PrimitiveColor(Properties["Color"].ToString().GetColorFromString()),
 				Flags = GetPrimitiveFlags(),
 			},
 			BlockType.Light => CreateClientSideLight(),
@@ -456,7 +481,7 @@ public class SchematicBlockData
 		PrimitiveObjectToy primitive = GameObject.Instantiate(PrefabManager.PrimitiveObject);
 
 		primitive.NetworkPrimitiveType = (PrimitiveToyType)Convert.ToInt32(Properties["PrimitiveType"]);
-		primitive.NetworkMaterialColor = Properties["Color"].ToString().GetColorFromString();
+		primitive.NetworkMaterialColor = PrimitiveColor(Properties["Color"].ToString().GetColorFromString());
 		
 		primitive.NetworkPrimitiveFlags = GetPrimitiveFlags();
 

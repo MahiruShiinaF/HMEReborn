@@ -291,8 +291,6 @@ public sealed class ActionEventHostObject
                             primitive.NetworkPrimitiveFlags |= PrimitiveFlags.Visible;
                         else
                             primitive.NetworkPrimitiveFlags &= ~PrimitiveFlags.Visible;
-                        if (primitive.TryGetComponent<PrimitiveOutline>(out var outline))
-                            outline.SetVisible((primitive.NetworkPrimitiveFlags & PrimitiveFlags.Visible) != 0);
                         break;
                     }
                     case nameof(PrimitiveFlags.Collidable):
@@ -314,7 +312,7 @@ public sealed class ActionEventHostObject
                         break;
                     }
                     case nameof(Color):
-                        primitive.NetworkMaterialColor = action.Value.GetColorFromString();
+                        primitive.NetworkMaterialColor = _schematic.ActionColor(targetObjectId, action.Value.GetColorFromString());
                         break;
                 }
                 

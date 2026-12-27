@@ -17,4 +17,7 @@ public class SchematicSpawningEventArgs : EventArgs, ICancellableEvent
 	public string Name { get; }
 
 	public bool IsAllowed { get; set; }
+
+	/// <summary>Set to true when a plugin needs all otherwise automatic visual transforms.</summary>
+	public bool PreserveTransforms { get; set; }
 }

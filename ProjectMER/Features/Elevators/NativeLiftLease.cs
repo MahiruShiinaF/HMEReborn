@@ -21,6 +21,7 @@ internal sealed partial class NativeLiftRuntime
             if(!float.IsFinite(value) || value is <.25f or >2f)throw new ArgumentOutOfRangeException(nameof(value));
             TravelTime!.SetValue(_cabin,_duration/value);
             _speed=value;
+            if (_smoothVerticalRide) ConfigureVerticalRide();
         }
     }
     private static FieldInfo ChamberField(string name)=>typeof(ElevatorChamber).GetField(name,
@@ -63,6 +64,9 @@ internal sealed partial class NativeLiftRuntime
         if(parts.Any(x=>x.netId==0 || !NetworkServer.spawned.TryGetValue(x.netId,out var id) || id!=x.netIdentity))
             throw new InvalidOperationException("原梯尚未完成网络注册。");
         var saved=parts.Select(p=>(part:p,pos:p.transform.position,rot:p.transform.rotation)).ToArray();
+        var savedTravel = new[]{
+            (door:first, top:(Vector3)Top!.GetValue(first), bottom:(Vector3)Bottom!.GetValue(first)),
+            (door:second, top:(Vector3)Top!.GetValue(second), bottom:(Vector3)Bottom!.GetValue(second))};
         var timer=(float)TravelTime!.GetValue(car);
         var auto=car.GetComponent<ElevatorAutoReturn>();
         bool active=auto && auto.enabled;
@@ -78,6 +82,11 @@ internal sealed partial class NativeLiftRuntime
                     entries.Remove(id);
             _landingAliases.Clear();
             foreach(var item in saved)if(item.part)item.part.transform.SetPositionAndRotation(item.pos,item.rot);
+            foreach(var item in savedTravel) if(item.door)
+            {
+                Top!.SetValue(item.door,item.top);
+                Bottom!.SetValue(item.door,item.bottom);
+            }
             if(car)
             {
                 TravelTime.SetValue(car,timer);
@@ -98,6 +107,14 @@ internal sealed partial class NativeLiftRuntime
         _doors[0]=first; _doors[1]=second; _cabin=car;
         first.transform.SetPositionAndRotation(low,a);
         second.transform.SetPositionAndRotation(high,b);
+        // Borrowed native doors retain cached local endpoints from the map.
+        // Rebuild both segments for the replacement landing pair so they meet
+        // at the same midpoint as an independently spawned lift.
+        var borrowedTravel = second.TargetPosition - first.TargetPosition;
+        FitTravel(first, Quaternion.Inverse(a) * borrowedTravel, true);
+        FitTravel(second, Quaternion.Inverse(b) * borrowedTravel, true);
+        PositionGateBPanel(first,0,first.TargetPosition);
+        PositionGateBPanel(second,1,second.TargetPosition);
         car.transform.SetPositionAndRotation(car.DestinationDoor.TargetPosition,car.DestinationDoor.transform.rotation);
         bounds.SetValue(car,false);
         path.SetValue(car,null);

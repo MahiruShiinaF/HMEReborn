@@ -114,6 +114,7 @@ public sealed partial class Elevator
     }
     private void ApplyLocks()
     {
+        runtime.Wake();
         bool block=locked||!enabled;
         if(block) Cancel();
         const ushort mask=(ushort)DoorLockReason.SpecialDoorFeature;

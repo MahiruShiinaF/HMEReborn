@@ -108,6 +108,36 @@ public class MapSchematic
 		return false;
 	}
 
+	private readonly Dictionary<string, MapEditorObject> _retained = [];
+
+	// Only transfer one unambiguous, unchanged placement. Other objects keep the
+	// original teardown, plugin events, room expansion and interaction lifecycle.
+	internal void RetainVisuals(MapSchematic previous)
+	{
+		if (previous.IsLoading || previous._active.Count != 0 || _retained.Count != 0 ||
+		    Events.Handlers.Schematic.HasLifetimeHooks || ProjectMER.Singleton.Config?.AutoOptimization != true) return;
+		var candidates = new Dictionary<string, MapEditorObject?>();
+		foreach (var obj in previous.SpawnedObjects)
+		{
+			if (!obj) continue;
+			if (!candidates.TryAdd(obj.Id, obj)) candidates[obj.Id] = null;
+		}
+		foreach (var pair in candidates)
+		{
+			var obj = pair.Value;
+			if (!obj || obj!.Base is not SerializableSchematic old || !Schematics.TryGetValue(pair.Key, out var next) ||
+			    obj.Room.Base == null || old.Room != next.Room || old.Index != next.Index || old.SchematicName != next.SchematicName ||
+			    old.FolderPath != next.FolderPath || next.PreparedData != null || next.OnFirstRead != null ||
+			    !obj.transform.position.Equals(obj.Room.GetAbsolutePosition(next.Position)) ||
+			    !obj.transform.rotation.Equals(obj.Room.GetAbsoluteRotation(next.Rotation)) ||
+			    !obj.transform.localScale.Equals(next.Scale) ||
+			    !obj.TryGetComponent<SchematicObject>(out var root) || !root.CanPatch) continue;
+			_retained.Add(pair.Key, obj);
+		}
+		if (_retained.Count > 0)
+			previous.SpawnedObjects.RemoveAll(obj => obj && _retained.TryGetValue(obj.Id, out var retained) && retained == obj);
+	}
+
 	public void Reload() => Reload(SpawnedObjects.Count > 0);
 
 	internal void Reload(bool defer)
@@ -119,8 +149,20 @@ public class MapSchematic
 		}
 		else MapUtils.LoadedMaps.Add(Name, this);
 
+		if (!IsLoading) RetainVisuals(this);
+		var retained = new Dictionary<string, MapEditorObject>(_retained);
+		_retained.Clear();
 		StopGeneration();
-		if (_unloaded) return;
+		if (_unloaded)
+		{
+			foreach (var obj in retained.Values) DestroyInstance(obj);
+			return;
+		}
+		foreach (var pair in retained)
+		{
+			_retained.Add(pair.Key, pair.Value);
+			SpawnedObjects.Add(pair.Value);
+		}
 		_skipped = [];
 		bool legacy = ProjectMER.Singleton.Config!.BackwardСompatibility;
 		if (legacy) _loadedIds = [];
@@ -167,6 +209,31 @@ public class MapSchematic
 				if (_skipped!.Contains(id) || !ReferenceEquals(source[id], data)) continue;
 				try
 				{
+					if (data is SerializableSchematic model && _retained.Remove(id, out var existing) && existing)
+					{
+						_active.Add(id, batch);
+						try
+						{
+							var token = batch.Token;
+							var input = await MapUtils.LoadSchematicAsync(model.FolderPath, model.SchematicName, token);
+							token.ThrowIfCancellationRequested();
+							if (generation != Generation || !existing || !ReferenceEquals(source[id], model)) continue;
+							if (input == null || (!Events.Handlers.Schematic.HasLifetimeHooks &&
+							    await existing.GetComponent<SchematicObject>().Patch(input, token)))
+							{
+								existing.Base = model;
+								model._prevIndex = model.Index;
+								_loadedIds?.Add(id);
+								continue;
+							}
+							SpawnedObjects.Remove(existing);
+							DestroyInstance(existing);
+						}
+						finally
+						{
+							if (_active.TryGetValue(id, out var owner) && owner == batch) _active.Remove(id);
+						}
+					}
 					await SpawnAsync(id, data, source, batch);
 				}
 				catch (OperationCanceledException) when (batch.IsCancellationRequested)
@@ -190,6 +257,7 @@ public class MapSchematic
 			batch.Dispose();
 			if (generation == Generation)
 			{
+				_retained.Clear();
 				_skipped = null;
 				_loadedIds = null;
 				_matchedLegacyGates = null;
@@ -206,6 +274,7 @@ public class MapSchematic
 	private void StopGeneration()
 	{
 		Generation++;
+		_retained.Clear();
 		_matchedLegacyGates = null;
 		_skipped = null;
 		_loadedIds = null;
@@ -356,6 +425,7 @@ public class MapSchematic
 	public void DestroyObject(string id)
 	{
 		CancelObject(id);
+		_retained.Remove(id);
 		_loadedIds?.Remove(id);
 		for (int i = SpawnedObjects.Count - 1; i >= 0; --i)
 		{

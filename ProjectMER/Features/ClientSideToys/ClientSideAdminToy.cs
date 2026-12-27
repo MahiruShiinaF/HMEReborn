@@ -18,6 +18,47 @@ public abstract class ClientSideAdminToy
     
     private bool _spawnMessageSet = false;
     private SpawnMessage _spawnMessage;
+    private int _messageBytes;
+    private byte[]? _packed;
+    private static readonly Action<SpawnMessage, int, int, int>? ReportSend = ResolveDiagnostics();
+
+    // Mirror batches reliable segments per connection. Reuse the exact packed
+    // bytes across viewers while keeping its diagnostics and size checks.
+    private static Action<SpawnMessage, int, int, int>? ResolveDiagnostics()
+    {
+        try
+        {
+            var method = typeof(NetworkDiagnostics).GetMethod("OnSend",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            return method?.MakeGenericMethod(typeof(SpawnMessage)).CreateDelegate(
+                typeof(Action<SpawnMessage, int, int, int>)) as Action<SpawnMessage, int, int, int>;
+        }
+        catch (Exception) { return null; }
+    }
+
+    internal static int Batched { get; private set; }
+    protected void ResetMessage()
+    {
+        _spawnMessageSet = false;
+        _spawnMessage = default;
+        _messageBytes = 0;
+        _packed = null;
+    }
+
+    internal int MessageBytes
+    {
+        get
+        {
+            if (_messageBytes != 0) return _messageBytes;
+            using var writer = NetworkWriterPool.Get();
+            var message = GetSpawnMessage(writer);
+            writer.Position = 0;
+            NetworkMessages.Pack(message, writer);
+            if (ReportSend != null && writer.Position <= 512 && ProjectMER.Singleton?.Config?.AutoOptimization == true)
+                _packed = writer.ToArray();
+            return _messageBytes = writer.Position;
+        }
+    }
 
     public ClientSideAdminToy()
     {
@@ -84,8 +125,18 @@ public abstract class ClientSideAdminToy
     
     public void Spawn(NetworkConnection conn)
     {
-        using var writer = NetworkWriterPool.Get();
-        conn.Send(GetSpawnMessage(writer));
+        if (!_spawnMessageSet)
+        {
+            using var writer = NetworkWriterPool.Get();
+            GetSpawnMessage(writer);
+        }
+        if (_packed != null && ReportSend != null && _packed.Length <= NetworkMessages.MaxMessageSize(0))
+        {
+            ReportSend(_spawnMessage, 0, _packed.Length, 1);
+            conn.Send(new ArraySegment<byte>(_packed), 0);
+            Batched++;
+        }
+        else conn.Send(_spawnMessage);
     }
     
     public void Destroy(NetworkConnection conn)

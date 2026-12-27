@@ -199,13 +199,12 @@ public sealed class IndependentElevatorStateMachine
 	/// Advances the state machine by elapsed seconds. Large deltas may carry through multiple phases,
 	/// keeping the final position and phase deterministic.
 	/// </summary>
-	public void Tick(float deltaTime) => Advance(deltaTime, false, false);
+	public void Tick(float deltaTime) => Advance(deltaTime, false);
 
-	// The runtime samples one doorway per update. Never depart a second floor using the
-	// previous floor's sample, even if an overloaded server supplied a very large delta.
-	internal void TickWithDoorSensor(float deltaTime, bool blocked) => Advance(deltaTime, blocked, true);
+	// Stop at each landing so passengers can leave even after a long frame.
+	internal void TickToArrival(float deltaTime) => Advance(deltaTime, true);
 
-	private void Advance(float deltaTime, bool blocked, bool stopOnArrival)
+	private void Advance(float deltaTime, bool stopOnArrival)
 	{
 		if (!IsFinite(deltaTime) || deltaTime < 0f)
 			return;
@@ -222,13 +221,6 @@ public sealed class IndependentElevatorStateMachine
 					return;
 
 				case IndependentElevatorState.ClosingDoors:
-					if (blocked)
-					{
-						// Reopen before dequeuing. Do not consume the stale remainder of this tick.
-						_activeFloor = CurrentFloor;
-						SetPhase(IndependentElevatorState.OpeningDoors, _doorOpenSeconds);
-						return;
-					}
 					if (!ConsumePhase(ref remaining))
 						return;
 					StartNextTrip();
@@ -248,11 +240,6 @@ public sealed class IndependentElevatorStateMachine
 					break;
 
 				case IndependentElevatorState.DoorsOpen:
-					if (blocked)
-					{
-						SetPhase(IndependentElevatorState.DoorsOpen, _doorDwellSeconds);
-						return;
-					}
 					if (!ConsumePhase(ref remaining))
 						return;
 					_activeFloor = null;

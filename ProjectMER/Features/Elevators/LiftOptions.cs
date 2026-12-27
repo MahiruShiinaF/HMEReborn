@@ -8,10 +8,11 @@ internal sealed class LiftOptions
 {
     internal readonly string Mode, Id;
     internal readonly ElevatorGroup Group;
-    internal readonly bool Enabled, Locked, Queue, AntiCrush, AutoOpen, AutoClose, All;
+    internal readonly bool Enabled, Locked, Queue, AutoOpen, AutoClose, All;
     internal readonly int Initial;
     internal readonly float Cooldown, Hold, OpenDelay, CloseDelay;
     internal readonly DoorPermissionFlags[] Permissions;
+    internal readonly UnityEngine.Vector3[]? ButtonCenters;
 
     internal LiftOptions(Dictionary<string,object> data)
     {
@@ -31,6 +32,20 @@ internal sealed class LiftOptions
             return v;
         }
         Mode=Get("ElevatorMode","Independent");
+        if (Get("CabinPrefab","")=="DiagonalCargoElevator_GateB")
+        {
+            float Axis(string key, float fallback)
+            {
+                if (!data.ContainsKey(key)) return fallback;
+                if (!float.TryParse(Get(key,""),NumberStyles.Float,CultureInfo.InvariantCulture,out var value) ||
+                    !float.IsFinite(value)) throw new InvalidDataException("Invalid lift coordinate: "+key);
+                return value;
+            }
+            // Studio 15 exports offsets from the old (0, 1.24755, .5) anchor.
+            UnityEngine.Vector3 Center(string key,float z) => new(Axis(key+"X",.00023f),
+                1.24755f+Axis(key+"Y",-.227158f),.5f+Axis(key+"Z",z));
+            ButtonCenters = new[]{Center("LowerButton",-9.3011f),Center("UpperButton",.44305658f)};
+        }
         if (Mode is not ("Independent" or "ReplaceNative" or "ReuseFreeGroup"))
             throw new InvalidDataException("未知电梯模式 "+Mode);
         string group=Get("NativeGroup",Get("Group",""));
@@ -42,7 +57,6 @@ internal sealed class LiftOptions
         Enabled=Flag("IsEnabled",true);
         Locked=Flag("IsLocked");
         Queue=Flag("AllowQueue");
-        AntiCrush=Flag("AntiCrush",true);
         AutoOpen=Flag("AutoOpen",true);
         AutoClose=Flag("AutoClose");
         Initial=Integer("InitialFloor",-1,-1,1);

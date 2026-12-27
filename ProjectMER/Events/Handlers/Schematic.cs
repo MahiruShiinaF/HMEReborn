@@ -13,6 +13,11 @@ public static class Schematic
 
 	public static event LabEventHandler<SchematicDestroyedEventArgs> SchematicDestroyed;
 
+	// The built-in audio handler has no work on a visual-only root. External
+	// listeners must still receive the complete destroy/spawn lifecycle.
+	internal static bool HasLifetimeHooks => SchematicSpawning != null || SchematicDestroyed != null ||
+	    (SchematicSpawned != null && SchematicSpawned != AudioProjectMER.ActionHandler.OnSchematicSpawned);
+
 	internal static void OnSchematicSpawning(SchematicSpawningEventArgs ev) => InvokeEvent(SchematicSpawning, ev);
 
 	internal static void OnSchematicSpawned(SchematicSpawnedEventArgs ev) => InvokeEvent(SchematicSpawned, ev);

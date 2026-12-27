@@ -1,5 +1,7 @@
 global using Logger = LabApi.Features.Console.Logger;
 
+using System.Diagnostics;
+using System.Reflection;
 using HarmonyLib;
 using LabApi.Events.CustomHandlers;
 using LabApi.Events.Handlers;
@@ -53,9 +55,9 @@ public sealed class ProjectMER : Plugin<Config>
 
 	public override void Enable()
 	{
+		var startup = Stopwatch.StartNew();
 		Singleton = this;
-        Logger.Info($"HMEReborn {typeof(ProjectMER).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false).OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion}");
-        Logger.Info($"[{Name}] {typeof(ProjectMER).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false).OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion}");
+		Performance.SchematicCache.Configure(Config!);
 
 		// Utf8Json generates formatters lazily. Prepare the nested types before the
 		// first spawn so this one-time work stays outside the gameplay frame budget.
@@ -91,6 +93,9 @@ public sealed class ProjectMER : Plugin<Config>
 			Directory.CreateDirectory(SchematicsDir);
 		}
 
+		Performance.PrefabCosts.Start(Config!);
+		_maintenance = MEC.Timing.RunCoroutine(Maintain());
+
 		CustomHandlersManager.RegisterEventsHandler(GenericEventsHandler);
 		CustomHandlersManager.RegisterEventsHandler(ToolGunEventsHandler);
 		CustomHandlersManager.RegisterEventsHandler(AcionOnEventHandlers);
@@ -119,6 +124,23 @@ public sealed class ProjectMER : Plugin<Config>
 
 			Logger.Debug("FileSystemWatcher enabled!");
 		}
+
+		PrintStartup(startup.ElapsedMilliseconds);
+	}
+
+	private void PrintStartup(long elapsedMs)
+	{
+		// LocalAdmin treats each color segment as a separate console line.
+		var version = typeof(ProjectMER).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+			?.InformationalVersion ?? $"v{Version}";
+		bool auto = Config!.AutoOptimization;
+		var apiVersion = LabApi.Features.LabApiProperties.CurrentVersion.ToString();
+		if (apiVersion == "2.0.0") apiVersion += " beta2";
+		Logger.Raw($"╭─ {Name} {version}  ──  LabAPI {apiVersion}", ConsoleColor.Cyan);
+		Logger.Raw($"│  Automatic Prefab Optimization      ·  APO 5.0{(auto ? "" : "  [OFF]")}",
+			auto ? ConsoleColor.White : ConsoleColor.Yellow);
+		Logger.Raw("│  Elevator Performance Optimization  ·  EPO 2.0", ConsoleColor.White);
+		Logger.Raw($"╰─ READY   ·   端口 {LabApi.Features.Wrappers.Server.Port}   ·   初始化 {elapsedMs} ms", ConsoleColor.Green);
 	}
 
 	private async void OnMapFileChanged(object sender, FileSystemEventArgs ev)
@@ -140,10 +162,26 @@ public sealed class ProjectMER : Plugin<Config>
 		catch (Exception ex) { Logger.Error(ex); }
 	}
 
+	private MEC.CoroutineHandle _maintenance;
+	private static IEnumerator<float> Maintain()
+	{
+		while (true)
+		{
+			yield return MEC.Timing.WaitForSeconds(30f);
+			Features.ClientSideToys.ClientSideToyManager.Sweep();
+			Performance.StaticToyPool.Trim(UnityEngine.Time.unscaledTime);
+			Performance.SchematicCache.Trim(DateTime.UtcNow.Ticks);
+			Performance.VisualPlan.Trim(DateTime.UtcNow.Ticks);
+		}
+	}
+
 	public override void Disable()
 	{
+		MEC.Timing.KillCoroutines(_maintenance);
 		Features.AnimationDistance.Clear();
 		Features.RuntimeProfile.Stop();
+		Performance.SchematicCache.Clear();
+		Performance.PrefabCosts.Stop();
 		ToolGunEventsHandler.DisableHud();
 		if (_mapFileSystemWatcher != null)
 		{
@@ -152,6 +190,7 @@ public sealed class ProjectMER : Plugin<Config>
 			_mapFileSystemWatcher = null;
 		}
 		MapUtils.UnloadAll();
+		Performance.StaticToyPool.Trim(0, true);
 		TeslaRooms.DestroyOwned();
 		ServerEvents.RoundRestarted -= IndependentElevatorController.Clear;
 		ServerEvents.RoundRestarted -= NativeLiftInstance.Clear;
@@ -177,7 +216,7 @@ public sealed class ProjectMER : Plugin<Config>
 
 	public override string Name => "HMEReborn";
 
-	public override string Description => "HMEReborn v0.1.0-beta | MER for LabAPI";
+	public override string Description => $"HMEReborn v{Version} | MER for LabAPI";
 
 	public override string Author => "'椎名真昼' | Derived from Michal78900/Smer4k.";
 

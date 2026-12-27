@@ -9,6 +9,15 @@ public static class ActionEventSerialization
 {
 	public const string ActionEventsPropertyName = "ActionEvents";
 
+	internal static bool TryReadActions(Dictionary<string, object>? properties, out List<ActionEventList> actions)
+	{
+		actions = null!;
+		if (properties == null || !TryGetValueIgnoreCase(properties, ActionEventsPropertyName, out var value))
+			return false;
+		actions = ReadEventListsFromObject(value);
+		return actions.Count != 0;
+	}
+
 	public static List<ActionEventList> ReadEventListsFromProperties(Dictionary<string, object>? properties, string key = ActionEventsPropertyName)
 	{
 		if (properties == null)
